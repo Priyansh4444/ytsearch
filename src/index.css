@@ -344,12 +344,7 @@ select {
 }
 
 .channel-swarm::before {
-  /*
-   * A 440px box centered on the cursor (padding sizes it, margin pulls it
-   * back by half), so the glow ends where its gradient does. Filling the
-   * stage instead clipped it to a hard edge on wide viewports. Pointer
-   * events stay off through inheritance from the stage.
-   */
+  /* A 440px box centered on the cursor: padding sizes it, margin centers it. */
   position: absolute;
   inset: var(--cursor-y) auto auto var(--cursor-x);
   margin: -220px;
