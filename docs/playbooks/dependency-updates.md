@@ -53,6 +53,18 @@ Re-check these on every update; delete an entry once it no longer applies.
 | `rust:1.97` in the overlay Dockerfiles | They build on a fixed production base image | the base image is rebuilt |
 | Rust 1.97.1 for `scripts/check-rust-public-surface.sh` | `cargo-hawk` is built against that rustc (`HAWK_TOOLCHAIN` overrides) | hawk is rebuilt for a newer rustc |
 
+## Security audit (2026-12-08)
+
+The weekly audit failed from 2026-11-30 on `ws` 8.21.0 (GHSA-37g9-w4hg-h9qr), which
+Miniflare pins exactly. [Wrangler 4.172.1](https://registry.npmjs.org/wrangler/4.172.1)
+and [Cloudflare Vitest plugin 1.11.1](https://registry.npmjs.org/@cloudflare/vitest-plugin/1.11.1)
+both select the stable Miniflare `5.20261207.1` (`ws` 8.23.1, workerd `1.20261207.1`);
+the override follows it, and `worker-configuration.d.ts` was regenerated with
+`wrangler types`. Because `bun audit` failed first, `cargo audit` had not run: patch
+updates cleared `serde_json` (1.0.157) and `url` (2.5.9). `cargo update -p url` alone
+left 2.5.8 locked; `--precise 2.5.9` selected it. Deployed reader and indexer images
+keep the old crates until their next release.
+
 ## Security audit (2026-11-10)
 
 The weekly `bun audit` had failed since 2026-10-26 on 22 advisories in `undici`, `zod`
