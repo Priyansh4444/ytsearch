@@ -1009,29 +1009,87 @@ fn parse_vtt_transcript(
 }
 
 fn parse_vtt_timestamp_ms(timestamp: &str) -> Option<TimestampMs> {
-    let (head, millis) = timestamp.rsplit_once('.')?;
-    let millis: u32 = millis.get(..3)?.parse().ok()?;
-    let mut parts = head.rsplit(':');
-    let seconds: u32 = parts.next()?.parse().ok()?;
-    let minutes: u32 = parts.next()?.parse().ok()?;
-    let hours: u32 = parts.next().unwrap_or("0").parse().ok()?;
-
+    let bytes = timestamp.as_bytes();
+    let dot = bytes.iter().rposition(|byte| *byte == b'.')?;
+    let millis = parse_u32_digits(bytes.get(dot.checked_add(1)?..)?.get(..3)?)?;
+    let mut head = bytes.get(..dot)?;
+    let seconds = parse_u32_digits(split_last_colon(&mut head)?)?;
+    let minutes = if head.contains(&b':') {
+        parse_u32_digits(split_last_colon(&mut head)?)?
+    } else {
+        let minutes = parse_u32_digits(head)?;
+        head = b"";
+        minutes
+    };
+    let hours = if head.is_empty() {
+        0
+    } else if let Some(hours) = split_last_colon(&mut head) {
+        parse_u32_digits(hours)?
+    } else {
+        parse_u32_digits(head)?
+    };
     hours
-        .checked_mul(60 * 60 * 1000)?
-        .checked_add(minutes.checked_mul(60 * 1000)?)?
-        .checked_add(seconds.checked_mul(1000)?)?
+        .checked_mul(3_600_000)?
+        .checked_add(minutes.checked_mul(60_000)?)?
+        .checked_add(seconds.checked_mul(1_000)?)?
         .checked_add(millis)
 }
 
-fn append_without_vtt_tags(output: &mut String, input: &str) {
-    let mut in_tag = false;
-    for character in input.chars() {
-        match character {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => output.push(character),
-            _ => {}
+fn split_last_colon<'a>(head: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let colon = head.iter().rposition(|byte| *byte == b':')?;
+    let component = head.get(colon.checked_add(1)?..)?;
+    *head = head.get(..colon)?;
+    Some(component)
+}
+
+fn parse_u32_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0_u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
         }
+        value = value
+            .checked_mul(10)?
+            .checked_add(u32::from(byte.checked_sub(b'0')?))?;
+    }
+    Some(value)
+}
+
+fn append_without_vtt_tags(output: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        let Some(rest) = bytes.get(cursor..) else {
+            break;
+        };
+        let Some(relative) = rest.iter().position(|byte| *byte == b'<') else {
+            push_utf8(output, rest);
+            break;
+        };
+        if relative > 0
+            && let Some(prefix) = rest.get(..relative)
+        {
+            push_utf8(output, prefix);
+        }
+        let Some(after_open) = rest.get(relative.saturating_add(1)..) else {
+            break;
+        };
+        let Some(end) = after_open.iter().position(|byte| *byte == b'>') else {
+            break;
+        };
+        cursor = cursor
+            .saturating_add(relative)
+            .saturating_add(end)
+            .saturating_add(2);
+    }
+}
+
+fn push_utf8(output: &mut String, bytes: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        output.push_str(text);
     }
 }
 
@@ -1110,6 +1168,121 @@ fn compact_date_to_rfc3339(date: &str) -> Option<String> {
 
 fn has_text(text: &str) -> bool {
     text.split_whitespace().next().is_some()
+}
+
+#[cfg(test)]
+mod workload_bench {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::indexing_slicing
+    )]
+    use super::{parse_json3_transcript, parse_vtt_transcript};
+    use std::fmt::Write;
+    use std::time::Instant;
+
+    #[allow(clippy::print_stdout)]
+    fn report(name: &str, elapsed_ms: u128, iters: u32, checksum: u64) {
+        let unit_ns = elapsed_ms
+            .saturating_mul(1_000_000)
+            .checked_div(u128::from(iters.max(1)))
+            .unwrap_or(0);
+        println!(
+            "BENCH name={name} elapsed_ms={elapsed_ms} iters={iters} unit_ns={unit_ns} checksum={checksum}"
+        );
+    }
+
+    fn clock_part(total: usize, divisor: usize) -> usize {
+        total.checked_div(divisor).unwrap_or(0)
+    }
+
+    fn sample_json3() -> String {
+        let mut body = String::from("{\"wireMagic\":\"pb3\",\"pens\":[");
+        for pen in 0_usize..40 {
+            if pen > 0 {
+                body.push(',');
+            }
+            let font = 12_u32
+                .saturating_add(u32::try_from(pen.checked_rem(6_usize).unwrap_or(0)).unwrap_or(0));
+            write!(
+                body,
+                "{{\"bs\":{pen},\"fs\":{font},\"fo\":0,\"sc\":\"#fff\"}}"
+            )
+            .ok();
+        }
+        body.push_str("],\"wpWinPositions\":[{\"ap\":0,\"ah\":0}],\"events\":[");
+        for event in 0_usize..3_000 {
+            if event > 0 {
+                body.push(',');
+            }
+            let start = event.saturating_mul(1_600);
+            write!(
+                body,
+                "{{\"tStartMs\":{start},\"dDurationMs\":1500,\"wWinId\":1,\"segs\":[{{\"utf8\":\"word{event} continues \"}},{{\"utf8\":\"here\\nit's fine\"}}]}}"
+            )
+            .ok();
+        }
+        body.push_str("]}");
+        body
+    }
+
+    fn sample_vtt() -> String {
+        let mut body = String::from("WEBVTT\n\n");
+        for cue in 0_usize..3_000 {
+            let start = cue.saturating_mul(1_600);
+            let end = start.saturating_add(1_500);
+            write!(
+                body,
+                "{:02}:{:02}:{:02}.000 --> {:02}:{:02}:{:02}.500 align:start\n<v Speaker>word{cue}</v> continues here\n\n",
+                clock_part(start, 3_600_000),
+                clock_part(start, 60_000).checked_rem(60).unwrap_or(0),
+                clock_part(start, 1_000).checked_rem(60).unwrap_or(0),
+                clock_part(end, 3_600_000),
+                clock_part(end, 60_000).checked_rem(60).unwrap_or(0),
+                clock_part(end, 1_000).checked_rem(60).unwrap_or(0),
+            )
+            .ok();
+        }
+        body
+    }
+
+    #[test]
+    #[ignore = "release timing harness; run scripts/perf/hot-paths.sh"]
+    fn workload_caption_parse() {
+        let json3 = sample_json3();
+        let vtt = sample_vtt();
+        let iters = 20_u32;
+        let mut checksum = 0_u64;
+        let started = Instant::now();
+        for _ in 0..iters {
+            let segments =
+                parse_json3_transcript("video", std::hint::black_box(&json3)).expect("json3");
+            checksum = checksum.wrapping_add(u64::try_from(segments.len()).unwrap_or(0));
+            checksum = checksum.wrapping_add(u64::try_from(segments[0].text.len()).unwrap_or(0));
+        }
+        report(
+            "parse_json3",
+            started.elapsed().as_millis(),
+            iters,
+            std::hint::black_box(checksum),
+        );
+
+        let mut checksum = 0_u64;
+        let started = Instant::now();
+        for _ in 0..iters {
+            let segments = parse_vtt_transcript("video", std::hint::black_box(&vtt)).expect("vtt");
+            checksum = checksum.wrapping_add(u64::try_from(segments.len()).unwrap_or(0));
+            checksum = checksum.wrapping_add(u64::try_from(segments[0].text.len()).unwrap_or(0));
+        }
+        report(
+            "parse_vtt",
+            started.elapsed().as_millis(),
+            iters,
+            std::hint::black_box(checksum),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1360,6 +1533,39 @@ printf '%s' '{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"fal
         assert_eq!((segments[0].start_ms, segments[0].end_ms), (0, 1000));
         assert_eq!(segments[0].text, "opening words");
         assert_eq!((segments[1].start_ms, segments[1].end_ms), (2000, 3000));
+    }
+
+    #[test]
+    fn vtt_timestamps_ignore_extra_hour_fields_and_unclosed_tags() {
+        assert_eq!(parse_vtt_timestamp_ms("01:02.250"), Some(62_250));
+        assert_eq!(parse_vtt_timestamp_ms("9:01:02:03.500"), Some(3_723_500));
+        assert_eq!(parse_vtt_timestamp_ms("1:2:3:04:05.009"), Some(11_045_009));
+        assert_eq!(parse_vtt_timestamp_ms("3:04:06.000"), Some(11_046_000));
+        let body = "\
+WEBVTT
+
+01:02.250 --> 9:01:02:03.500 align:start
+plain café <v Speaker>kept</v> tail
+
+1:2:3:04:05.009 --> 3:04:06.000
+unclosed <v Speaker rest
+";
+        let segments = parse_vtt_transcript("video", body).expect("vtt");
+        assert_eq!(
+            segments.len(),
+            2,
+            "{:?}",
+            segments
+                .iter()
+                .map(|segment| (segment.start_ms, segment.end_ms, segment.text.as_str()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(segments[0].start_ms, 62_250);
+        assert_eq!(segments[0].end_ms, 3_723_500);
+        assert_eq!(segments[0].text, "plain café kept tail");
+        assert_eq!(segments[1].start_ms, 11_045_009);
+        assert_eq!(segments[1].end_ms, 11_046_000);
+        assert_eq!(segments[1].text, "unclosed ");
     }
 
     #[test]
