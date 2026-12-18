@@ -420,7 +420,9 @@ test("channel swarm fills the home canvas without clipping hover labels", async 
     .poll(() => items.first().evaluate((element) => element.style.getPropertyValue("--magnet-x")))
     .not.toBe("0px");
   await expect
-    .poll(() => swarm.evaluate((element) => getComputedStyle(element, "::before").opacity))
+    .poll(() =>
+      swarm.locator(".channel-swarm-glow").evaluate((element) => getComputedStyle(element).opacity),
+    )
     .toBe("1");
 
   const searchInput = page.getByRole("combobox", { name: "Search transcripts" });

@@ -343,24 +343,30 @@ select {
     transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.channel-swarm::before {
-  /* A 440px box centered on the cursor: padding sizes it, margin centers it. */
+.channel-swarm-glow {
+  /*
+   * A 440px box centered on the cursor. The pointer handler moves it with
+   * `translate` alone, which needs no style recalc below the stage and no
+   * layout; `inset` and inherited custom properties needed both every frame.
+   */
   position: absolute;
-  inset: var(--cursor-y) auto auto var(--cursor-x);
+  top: 0;
+  left: 0;
+  width: 440px;
+  height: 440px;
   margin: -220px;
-  padding: 220px;
   background: radial-gradient(
     220px circle,
     rgb(255 199 153 / 10%),
     rgb(255 184 108 / 5%) 38%,
     transparent 72%
   );
-  content: "";
   opacity: 0;
+  pointer-events: none;
   transition: opacity 240ms ease;
 }
 
-.channel-swarm-visible[data-cursor-active="true"]::before {
+.channel-swarm-visible[data-cursor-active="true"] .channel-swarm-glow {
   opacity: 1;
 }
 
@@ -373,6 +379,23 @@ select {
   pointer-events: none;
   opacity: 0;
   transform: scale(1.03);
+}
+
+/*
+ * The pointer handler rewrites these on each pulled avatar every frame. Only
+ * the item's own transform reads them, so they are not inherited: a change
+ * then restyles the item alone, not its avatar and label too.
+ */
+@property --magnet-x {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --magnet-y {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
 }
 
 .channel-swarm-item {
@@ -517,7 +540,7 @@ select {
     scroll-snap-align: start;
   }
 
-  .channel-swarm::before,
+  .channel-swarm-glow,
   .channel-swarm-label {
     display: none;
   }
