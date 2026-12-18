@@ -3053,3 +3053,69 @@ fn read_video_ids(path: &Path) -> HashSet<String> {
         })
         .collect()
 }
+
+#[test]
+fn targeted_title_scores_follow_videos_whose_moments_interleave() {
+    let root = TempDir::new().expect("temp dir");
+    let chunks_path = root.path().join("chunks.jsonl");
+    let channels_path = root.path().join("channels.jsonl");
+    let index_path = root.path().join("index");
+    let mut chunks = File::create(&chunks_path).expect("chunks");
+    // Consecutive documents cycle through seven videos, so ascending document
+    // IDs visit videos out of order and each video owns a scattered ID list.
+    for index in 0..300 {
+        let video = index % 7;
+        let title = if video % 2 == 0 {
+            "Orbit planet"
+        } else {
+            "Planet"
+        };
+        let document = json!({
+            "id": format!("moment-{index}"), "video_id": format!("video-{video}"),
+            "title": title, "text": format!("planet notes {index}"),
+            "youtuber_handle": "@one", "youtuber_name": "One"
+        });
+        writeln!(chunks, "{document}").expect("write chunk");
+    }
+    File::create(&channels_path).expect("channels");
+    build_index(&chunks_path, &channels_path, &index_path).expect("build raw index");
+    let engine = RawSearchEngine::open(&index_path).expect("open raw index");
+
+    let fields = query_fields(None, true).expect("query fields");
+    let plan = |term: &str| {
+        let (mut plans, _) = engine
+            .conjunction_plans(&[term.to_string()], fields, false, 0)
+            .expect("plan");
+        plans.pop().expect("one plan")
+    };
+    let targets = engine
+        .matches_for_plan(&plan("planet"), None, &mut BlockCache::default())
+        .expect("planet matches");
+    assert_eq!(targets.len(), 300);
+    let targeted = engine
+        .matches_for_plan(&plan("orbit"), Some(&targets), &mut BlockCache::default())
+        .expect("targeted orbit matches");
+
+    let mut score_by_video = HashMap::new();
+    let mut matched = Vec::new();
+    for candidate in &targeted {
+        let (_, video) = engine.document_video(candidate.document()).expect("video");
+        assert_eq!(video.title, "Orbit planet");
+        let score = *score_by_video
+            .entry(video.title.clone() + &video.id)
+            .or_insert(candidate.score);
+        assert!((score - candidate.score).abs() <= f32::EPSILON);
+        matched.push(candidate.document());
+    }
+    let expected = targets
+        .iter()
+        .map(|target| target.document())
+        .filter(|&document| {
+            engine
+                .document_video(document)
+                .is_ok_and(|(_, video)| video.title == "Orbit planet")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(matched, expected);
+    assert_eq!(score_by_video.len(), 4);
+}
