@@ -431,7 +431,7 @@ impl RawSearchEngine {
         // run, which holds only if its documents ascend strictly.
         if !videos
             .iter()
-            .all(|video| video.documents.is_sorted_by(|left, right| left < right))
+            .all(|video| video.documents.is_strictly_increasing())
         {
             return Err(Error::Corrupt(
                 "video documents must be strictly increasing".to_string(),

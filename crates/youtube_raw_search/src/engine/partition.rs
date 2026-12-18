@@ -121,7 +121,7 @@ impl DocumentPartition {
 pub(super) fn video_disjoint_boundaries(videos: &[VideoMeta]) -> Vec<u32> {
     let mut spans = videos
         .iter()
-        .filter_map(|video| Some((*video.documents.first()?, *video.documents.last()?)))
+        .filter_map(|video| Some((video.documents.first()?, video.documents.last()?)))
         .collect::<Vec<_>>();
     spans.sort_unstable();
     let mut boundaries = Vec::new();

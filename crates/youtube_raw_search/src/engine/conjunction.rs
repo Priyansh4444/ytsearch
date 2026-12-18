@@ -56,7 +56,7 @@ struct TextAlternativeCursor<'a> {
 }
 
 struct TitleVideoCursor<'a> {
-    documents: &'a [u32],
+    documents: &'a video_documents::VideoDocuments,
     document_index: usize,
     score: f32,
     exact_mask: u8,
@@ -1090,17 +1090,8 @@ impl<'a> StreamingTermPlan<'a> {
 impl TitleVideoCursor<'_> {
     /// Index of the first remaining document at or after `target`.
     fn first_at_or_after(&self, target: u32) -> usize {
-        let remaining = &self.documents[self.document_index..];
-        match (remaining.first(), remaining.last()) {
-            // Video documents ascend strictly (checked at load), so a run
-            // whose span equals its length is contiguous, and the answer is
-            // arithmetic. Nearly every video is one run, and each probe of
-            // the binary search was a cache miss.
-            (Some(&first), Some(&last)) if (last - first) as usize + 1 == remaining.len() => {
-                self.document_index + (target.saturating_sub(first) as usize).min(remaining.len())
-            }
-            _ => self.document_index + remaining.partition_point(|document| *document < target),
-        }
+        self.documents
+            .first_at_or_after(self.document_index, target)
     }
 }
 
@@ -1123,7 +1114,7 @@ impl<'a> TitlePlanCursor<'a> {
         let pending = videos
             .iter()
             .enumerate()
-            .map(|(index, video)| std::cmp::Reverse((video.documents[0], index)))
+            .filter_map(|(index, video)| Some(std::cmp::Reverse((video.documents.first()?, index))))
             .collect();
         Ok(Self { videos, pending })
     }
@@ -1143,7 +1134,7 @@ impl<'a> TitlePlanCursor<'a> {
             let video = &mut self.videos[index];
             video.document_index = video.first_at_or_after(target);
             match video.documents.get(video.document_index) {
-                Some(&next) => *top = std::cmp::Reverse((next, index)),
+                Some(next) => *top = std::cmp::Reverse((next, index)),
                 None => {
                     std::collections::binary_heap::PeekMut::pop(top);
                 }
@@ -1168,7 +1159,7 @@ impl<'a> TitlePlanCursor<'a> {
             );
             video.document_index += 1;
             match video.documents.get(video.document_index) {
-                Some(&next) => *top = std::cmp::Reverse((next, index)),
+                Some(next) => *top = std::cmp::Reverse((next, index)),
                 None => {
                     std::collections::binary_heap::PeekMut::pop(top);
                 }
@@ -1305,9 +1296,10 @@ mod strategy_tests {
     fn title_video_seek_matches_binary_search_for_contiguous_and_gapped_runs() {
         let lists: [&[u32]; 4] = [&[5, 6, 7, 8, 9], &[5, 6, 8, 9], &[0, 1, 2, 40], &[7]];
         for documents in lists {
+            let compact = video_documents::VideoDocuments::from(documents.to_vec());
             for document_index in 0..=documents.len() {
                 let cursor = TitleVideoCursor {
-                    documents,
+                    documents: &compact,
                     document_index,
                     score: 0.0,
                     exact_mask: 0,

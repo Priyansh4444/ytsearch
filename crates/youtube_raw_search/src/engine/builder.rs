@@ -321,7 +321,7 @@ where
                 view_count: source.view_count,
                 like_count: source.like_count,
                 comment_count: source.comment_count,
-                documents: Vec::new(),
+                documents: video_documents::VideoDocuments::default(),
             });
             last_document_start.push(None);
             video_ids.insert(source.video_id, video);
