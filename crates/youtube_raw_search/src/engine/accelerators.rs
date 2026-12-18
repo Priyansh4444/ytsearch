@@ -168,9 +168,9 @@ fn write_accelerators(
             for value in [
                 checkpoint.previous_id,
                 checkpoint.decoded,
-                u32_len(checkpoint.posting_cursor)?,
-                u32_len(checkpoint.first_cursor)?,
-                u32_len(checkpoint.remaining_cursor)?,
+                checkpoint.posting_cursor,
+                checkpoint.first_cursor,
+                checkpoint.remaining_cursor,
             ] {
                 payload.extend_from_slice(&value.to_le_bytes());
             }
@@ -279,6 +279,11 @@ fn write_bitmaps(
     let mut file = ColdWriter::create(&index_path.join(BITMAPS_FILE))?;
     file.write_all(&output)?;
     Ok(file.finish()?)
+}
+
+/// Whether a stored offset points past the end of its stream.
+fn beyond(offset: u32, stream: &[u8]) -> bool {
+    !usize::try_from(offset).is_ok_and(|offset| offset <= stream.len())
 }
 
 fn u32_len(value: usize) -> Result<u32> {
@@ -471,12 +476,25 @@ impl Accelerators {
         let mut entries: Vec<SkipEntry> = Vec::with_capacity((blocks as usize).saturating_sub(1));
         for index in 0..(blocks as usize).saturating_sub(1) {
             let at = start + index * CHECKPOINT_BYTES;
+            let mut fields = [0_u32; 5];
+            let mut field_at = at;
+            for field in &mut fields {
+                *field = read_u32(bytes, field_at)?;
+                field_at = field_at.saturating_add(4);
+            }
+            let [
+                previous_id,
+                decoded,
+                posting_cursor,
+                first_cursor,
+                remaining_cursor,
+            ] = fields;
             let entry = SkipEntry {
-                previous_id: read_u32(bytes, at)?,
-                decoded: read_u32(bytes, at + 4)?,
-                posting_cursor: read_u32(bytes, at + 8)? as usize,
-                first_cursor: read_u32(bytes, at + 12)? as usize,
-                remaining_cursor: read_u32(bytes, at + 16)? as usize,
+                previous_id,
+                decoded,
+                posting_cursor,
+                first_cursor,
+                remaining_cursor,
             };
             let expected_decoded = (index as u32 + 1) * self.block_postings;
             let monotonic = entries.last().is_none_or(|previous| {
@@ -487,9 +505,9 @@ impl Accelerators {
             });
             if entry.decoded != expected_decoded
                 || !monotonic
-                || entry.posting_cursor > streams.postings.len()
-                || entry.first_cursor > streams.first_positions.len()
-                || entry.remaining_cursor > streams.remaining_positions.len()
+                || beyond(entry.posting_cursor, streams.postings)
+                || beyond(entry.first_cursor, streams.first_positions)
+                || beyond(entry.remaining_cursor, streams.remaining_positions)
             {
                 return Err(Error::Corrupt(
                     "accelerator checkpoints are invalid".to_string(),

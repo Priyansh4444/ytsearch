@@ -906,10 +906,14 @@ impl<'a> TextAlternativeCursor<'a> {
             self.skip_floor = index;
             if let Some(entry) = index.checked_sub(1).map(|index| skips[index])
                 && entry.decoded > self.decoded
+                && let (Ok(posting_cursor), Ok(first_cursor)) = (
+                    usize::try_from(entry.posting_cursor),
+                    usize::try_from(entry.first_cursor),
+                )
             {
-                self.posting_cursor = entry.posting_cursor;
+                self.posting_cursor = posting_cursor;
                 if self.positions.is_some() {
-                    self.position_cursor = entry.first_cursor;
+                    self.position_cursor = first_cursor;
                 }
                 self.previous_document = entry.previous_id;
                 self.decoded = entry.decoded;

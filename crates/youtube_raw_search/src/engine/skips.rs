@@ -19,14 +19,20 @@ pub(super) const SKIP_MIN_POSTINGS: u32 = 4_096;
 const SKIP_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Cursor state after `decoded` postings, all with IDs at most `previous_id`.
+///
+/// Stream offsets are `u32`, as in the accelerator sidecar, so an entry is
+/// 20 bytes instead of 32. A list whose streams outgrow `u32` gets no
+/// checkpoints and is walked in full.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SkipEntry {
     pub(super) previous_id: u32,
     pub(super) decoded: u32,
-    pub(super) posting_cursor: usize,
-    pub(super) first_cursor: usize,
-    pub(super) remaining_cursor: usize,
+    pub(super) posting_cursor: u32,
+    pub(super) first_cursor: u32,
+    pub(super) remaining_cursor: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<SkipEntry>() == 20);
 
 type SkipSlot = Arc<OnceLock<Option<Arc<[SkipEntry]>>>>;
 
@@ -120,7 +126,7 @@ pub(super) fn build_skip_entries(
     let mut target = 0;
     loop {
         if cursor.decoded > 0 && cursor.decoded.is_multiple_of(interval) {
-            entries.push(cursor.skip_entry());
+            entries.push(cursor.skip_entry()?);
         }
         let Some(id) = cursor.next_at_least(target, &mut scratch)? else {
             return Ok(entries);
