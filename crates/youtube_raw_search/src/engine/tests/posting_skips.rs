@@ -101,7 +101,7 @@ fn checkpoints_record_the_state_after_each_interval() {
                 .expect("posting");
             next = id + 1;
         }
-        assert_eq!(reference.skip_entry(), *entry);
+        assert_eq!(reference.skip_entry().expect("entry"), *entry);
     }
 }
 

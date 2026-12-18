@@ -169,14 +169,18 @@ impl<'a> PositionedPostingCursor<'a> {
         }
     }
 
-    pub(super) fn skip_entry(&self) -> skips::SkipEntry {
-        skips::SkipEntry {
+    pub(super) fn skip_entry(&self) -> Result<skips::SkipEntry> {
+        let offset = |value: usize| {
+            u32::try_from(value)
+                .map_err(|_| Error::Corrupt("posting stream offset exceeds u32".to_string()))
+        };
+        Ok(skips::SkipEntry {
             previous_id: self.previous_id,
             decoded: self.decoded,
-            posting_cursor: self.posting_cursor,
-            first_cursor: self.first_cursor,
-            remaining_cursor: self.remaining_positions.offset(),
-        }
+            posting_cursor: offset(self.posting_cursor)?,
+            first_cursor: offset(self.first_cursor)?,
+            remaining_cursor: offset(self.remaining_positions.offset())?,
+        })
     }
 
     /// Jumps to the last checkpoint whose postings all precede `target`.
@@ -191,11 +195,18 @@ impl<'a> PositionedPostingCursor<'a> {
         if entry.decoded <= self.decoded {
             return;
         }
+        let (Ok(posting_cursor), Ok(first_cursor), Ok(remaining_cursor)) = (
+            usize::try_from(entry.posting_cursor),
+            usize::try_from(entry.first_cursor),
+            usize::try_from(entry.remaining_cursor),
+        ) else {
+            return;
+        };
         self.previous_id = entry.previous_id;
         self.decoded = entry.decoded;
-        self.posting_cursor = entry.posting_cursor;
-        self.first_cursor = entry.first_cursor;
-        self.remaining_positions.seek(entry.remaining_cursor);
+        self.posting_cursor = posting_cursor;
+        self.first_cursor = first_cursor;
+        self.remaining_positions.seek(remaining_cursor);
     }
 
     pub(super) fn next_at_least(
