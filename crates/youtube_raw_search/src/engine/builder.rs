@@ -1524,29 +1524,30 @@ fn token_counts(value: &str) -> Result<TokenCounts> {
     Ok(counts)
 }
 
-fn record_token(counts: &mut TokenCounts, token: String, position: &mut u32) -> Result<()> {
-    match counts.terms.entry(token) {
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(TokenBuild {
+/// Counts one occurrence. Only a term's first occurrence in the field
+/// allocates its key; a repeat is a lookup by `&str`.
+fn record_token(counts: &mut TokenCounts, token: &str, position: &mut u32) -> Result<()> {
+    if let Some(entry) = counts.terms.get_mut(token) {
+        let tail = u32::try_from(counts.tails.len()).map_err(|_| {
+            Error::InvalidInput("one field contains more than 4 billion repeats".to_string())
+        })?;
+        counts.tails.push(PositionNode {
+            position: *position,
+            previous: entry.tail,
+        });
+        entry.frequency = entry.frequency.checked_add(1).ok_or_else(|| {
+            Error::InvalidInput("one term occurs more than 65,535 times in a field".to_string())
+        })?;
+        entry.tail = Some(tail);
+    } else {
+        counts.terms.insert(
+            token.to_owned(),
+            TokenBuild {
                 frequency: 1,
                 first_position: *position,
                 tail: None,
-            });
-        }
-        std::collections::hash_map::Entry::Occupied(mut entry) => {
-            let tail = u32::try_from(counts.tails.len()).map_err(|_| {
-                Error::InvalidInput("one field contains more than 4 billion repeats".to_string())
-            })?;
-            counts.tails.push(PositionNode {
-                position: *position,
-                previous: entry.get().tail,
-            });
-            let entry = entry.get_mut();
-            entry.frequency = entry.frequency.checked_add(1).ok_or_else(|| {
-                Error::InvalidInput("one term occurs more than 65,535 times in a field".to_string())
-            })?;
-            entry.tail = Some(tail);
-        }
+            },
+        );
     }
     *position = position
         .checked_add(1)
@@ -1554,17 +1555,22 @@ fn record_token(counts: &mut TokenCounts, token: String, position: &mut u32) -> 
     Ok(())
 }
 
-fn for_each_token(value: &str, mut visit: impl FnMut(String) -> Result<()>) -> Result<()> {
+/// Visits each lowercased alphanumeric run. One buffer serves every token,
+/// so the walk itself allocates only when a token outgrows the longest so far.
+fn for_each_token(value: &str, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
     let mut token = String::new();
     for character in value.chars() {
-        if character.is_alphanumeric() {
+        if character.is_ascii_alphanumeric() {
+            token.push(character.to_ascii_lowercase());
+        } else if character.is_alphanumeric() {
             token.extend(character.to_lowercase());
         } else if !token.is_empty() {
-            visit(std::mem::take(&mut token))?;
+            visit(&token)?;
+            token.clear();
         }
     }
     if !token.is_empty() {
-        visit(token)?;
+        visit(&token)?;
     }
     Ok(())
 }
@@ -1576,16 +1582,18 @@ fn append_value_bigrams(
     output: &mut ShardSpoolWriter,
     covered_terms: &HashSet<&str>,
 ) -> Result<()> {
-    let mut previous = None::<String>;
+    // The previous token, copied into one reused buffer.
+    let mut previous = String::new();
     let mut position = 0_u32;
     for_each_token(value, |token| {
-        if let Some(left) = previous.as_deref()
-            && covered_terms.contains(left)
-            && covered_terms.contains(token.as_str())
+        if !previous.is_empty()
+            && covered_terms.contains(previous.as_str())
+            && covered_terms.contains(token)
         {
-            output.append_bigram(left, &token, id, position, field)?;
+            output.append_bigram(&previous, token, id, position, field)?;
         }
-        previous = Some(token);
+        previous.clear();
+        previous.push_str(token);
         position = position
             .checked_add(1)
             .ok_or_else(|| Error::InvalidInput("one field exceeds 4 billion tokens".to_string()))?;
