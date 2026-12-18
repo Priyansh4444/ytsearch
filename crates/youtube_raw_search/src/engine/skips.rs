@@ -43,6 +43,18 @@ pub(super) struct SkipDirectory {
 }
 
 impl SkipDirectory {
+    /// `true` when this term's checkpoints are already resident.
+    pub(super) fn is_loaded(&self, term: u32, field: IndexedField) -> bool {
+        let Ok(slots) = self.slots.lock() else {
+            return false;
+        };
+        slots
+            .get(&(term, field))
+            .and_then(|slot| slot.get())
+            .and_then(|ready| ready.as_ref())
+            .is_some()
+    }
+
     /// Checkpoints for one term/field, built once per generation. `None`
     /// means walk without them: the list is short, the budget is spent, or
     /// the build failed (the walk then reports the same corruption).
