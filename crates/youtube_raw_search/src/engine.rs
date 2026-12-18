@@ -538,6 +538,10 @@ struct QueryFields {
 #[derive(Default)]
 struct BlockCache {
     blocks: HashMap<u32, Vec<u8>>,
+    /// One zstd context for every block this request decodes. A fresh
+    /// context per block costs a ~96 KiB allocation, and the streaming
+    /// decoder adds two 128 KiB buffers and a growing output on top.
+    decompressor: Option<zstd::bulk::Decompressor<'static>>,
 }
 
 impl SearchBackend for RawSearchEngine {
@@ -2262,8 +2266,17 @@ impl RawSearchEngine {
                 .bytes()
                 .get(start..end)
                 .ok_or_else(|| Error::Corrupt("document block extends beyond file".to_string()))?;
-            let decoded = zstd::stream::decode_all(compressed)?;
-            if decoded.len() != block.uncompressed_length as usize {
+            let decompressor = match &mut cache.decompressor {
+                Some(decompressor) => decompressor,
+                slot => slot.insert(zstd::bulk::Decompressor::new()?),
+            };
+            // The output is allocated once at its recorded size; a frame that
+            // decodes to more than that fails here instead of growing it.
+            let uncompressed_length = usize::try_from(block.uncompressed_length)
+                .map_err(|_| Error::Corrupt("document block is too large".to_string()))?;
+            let mut decoded = Vec::with_capacity(uncompressed_length);
+            decompressor.decompress_to_buffer(compressed, &mut decoded)?;
+            if decoded.len() != uncompressed_length {
                 return Err(Error::Corrupt(
                     "document block length does not match metadata".to_string(),
                 ));
