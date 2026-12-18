@@ -593,7 +593,7 @@ pub(super) async fn response(
         semantic_candidates(state, params, query)
     );
     let lexical = lexical?;
-    let (videos, mode, lead) = match semantic {
+    let (videos, mode) = match semantic {
         Ok(semantic) => {
             let semantic = video_results_from_hits_with_policy(
                 focus_moments(semantic, query, &lexical),
@@ -602,15 +602,15 @@ pub(super) async fn response(
                 RelevanceOrdering::Backend,
             );
             let lead = Lead::of(&lexical_query, &lexical);
-            (fuse(lexical, semantic, lead), "hybrid", Some(lead))
+            (fuse(lexical, semantic, lead), "hybrid")
         }
         Err(ApiError::SemanticUnavailable) => {
             tracing::warn!("semantic search unavailable; answering hybrid lexically");
-            (lexical, "lexical", None)
+            (lexical, "lexical")
         }
         Err(error) => return Err(error),
     };
-    tracing::info!(query, lexical_query, ?lead, "hybrid search");
+    tracing::info!(query_bytes = query.len(), "hybrid search");
     let total_videos = videos.len() as u64;
     let total_moments = videos.iter().map(|video| video.hits.len() as u64).sum();
     let offset = (page - 1).saturating_mul(u32::from(per_page)) as usize;

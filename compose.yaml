@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile.raw-search-selfhost
     restart: unless-stopped
     ports:
-      - "8108:8108"
+      - "127.0.0.1:8108:8108"
     environment:
       RAW_SEARCH_ADMIN_API_KEY: ${RAW_SEARCH_ADMIN_API_KEY:?set RAW_SEARCH_ADMIN_API_KEY}
       RAW_SEARCH_API_KEY: ${RAW_SEARCH_API_KEY:?set RAW_SEARCH_API_KEY}
@@ -32,7 +32,7 @@ services:
       init-backend:
         condition: service_completed_successfully
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     # The public API gets search-only credentials; admin keys, the YouTube key
     # and cookies belong to the indexing worker below.
     environment: &backend-environment
@@ -109,7 +109,7 @@ services:
         VITE_POSTHOG_HOST: ${VITE_POSTHOG_HOST:-https://us.i.posthog.com}
     restart: unless-stopped
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
 
 volumes:
   raw-mutable-data:

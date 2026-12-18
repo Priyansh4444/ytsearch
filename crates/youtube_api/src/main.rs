@@ -280,11 +280,8 @@ struct SearchVideoResult {
 struct SearchLogEvent {
     event: &'static str,
     backend: String,
-    query: String,
-    youtuber: Option<String>,
-    client_country: Option<String>,
-    cf_ray: Option<String>,
-    user_agent: Option<String>,
+    query_bytes: usize,
+    filtered_to_channel: bool,
     page: u32,
     per_page: u8,
     backend_page: u32,
@@ -551,7 +548,8 @@ async fn channel_image_handler(
         .await?;
     let avatar_url = resized_youtube_image_url(&avatar_url, 96);
 
-    let upstream = state
+    const MAX_IMAGE_BYTES: usize = 2_000_000;
+    let mut upstream = state
         .image_http
         .get(avatar_url)
         .send()
@@ -571,16 +569,20 @@ async fn channel_image_handler(
         .unwrap_or_else(|| HeaderValue::from_static("image/jpeg"));
     if upstream
         .content_length()
-        .is_some_and(|length| length > 2_000_000)
+        .is_some_and(|length| length > MAX_IMAGE_BYTES as u64)
     {
         return Err(ApiError::ChannelImage("image is too large".to_string()));
     }
-    let bytes = upstream
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = upstream
+        .chunk()
         .await
-        .map_err(|error| ApiError::ChannelImage(format!("body failed: {error}")))?;
-    if bytes.len() > 2_000_000 {
-        return Err(ApiError::ChannelImage("image is too large".to_string()));
+        .map_err(|error| ApiError::ChannelImage(format!("body failed: {error}")))?
+    {
+        if chunk.len() > MAX_IMAGE_BYTES - bytes.len() {
+            return Err(ApiError::ChannelImage("image is too large".to_string()));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     Ok(cache_response(
@@ -849,7 +851,7 @@ async fn search_handler(
     };
     let body = serde_json::to_vec(&response).map_err(std::io::Error::from)?;
     tracing::info!(
-        query,
+        query_bytes = query.len(),
         found = backend_found,
         returned_videos = response.videos.len(),
         returned_hits,
@@ -863,11 +865,8 @@ async fn search_handler(
         axiom.log_search(SearchLogEvent {
             event: "search_query",
             backend: state.backend_label.clone(),
-            query: query.to_string(),
-            youtuber: params.youtuber.clone(),
-            client_country: header_string(&headers, "cf-ipcountry"),
-            cf_ray: header_string(&headers, "cf-ray"),
-            user_agent: header_string(&headers, "user-agent"),
+            query_bytes: query.len(),
+            filtered_to_channel: params.youtuber.is_some(),
             page,
             per_page,
             backend_page: search_backend_page,
@@ -911,6 +910,11 @@ async fn create_index_request(
     let handle = normalize_handle_checked(&input.handle)?;
     let note = normalize_index_request_note(input.note)?;
     validate_target_backends(input.backends.as_deref())?;
+    state.rate_limiter.lock().await.allow(
+        "index-request-global".to_string(),
+        30,
+        Duration::from_secs(60),
+    )?;
     let request = state
         .index_queue
         .enqueue(IndexQueueItem {
