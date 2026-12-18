@@ -344,17 +344,19 @@ select {
 }
 
 .channel-swarm::before {
+  /* A 440px box centered on the cursor: padding sizes it, margin centers it. */
   position: absolute;
-  inset: 0;
+  inset: var(--cursor-y) auto auto var(--cursor-x);
+  margin: -220px;
+  padding: 220px;
   background: radial-gradient(
-    220px circle at var(--cursor-x, 50%) var(--cursor-y, 50%),
+    220px circle,
     rgb(255 199 153 / 10%),
     rgb(255 184 108 / 5%) 38%,
     transparent 72%
   );
   content: "";
   opacity: 0;
-  pointer-events: none;
   transition: opacity 240ms ease;
 }
 
