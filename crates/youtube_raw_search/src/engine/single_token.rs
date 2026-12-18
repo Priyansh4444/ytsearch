@@ -9,6 +9,8 @@ const MIN_SPLIT_TERM_CHARS: usize = 3;
 const MIN_FUZZY_SPLIT_COMPONENT_CHARS: usize = 3;
 const MAX_SPLIT_ALTERNATIVES: usize = 8;
 const SPLIT_SCORE_BONUS: f32 = 8.0;
+// Added to a corrected split whose components appear as an adjacent phrase.
+const SPLIT_PHRASE_BONUS: f32 = 8.0;
 
 // Compact missing-separator recovery is optional ranking, not a recall gate.
 // Avoid a second full positional sweep when both split terms are common.
@@ -129,7 +131,7 @@ impl RawSearchEngine {
         // distance-one component, and a same-document intersection.
         if !has_exact_split && !split.work_exceeded {
             let (fuzzy_split, fuzzy_split_terms) =
-                self.fuzzy_split_term_matches(term, fields, &mut split_work, &mut cache)?;
+                self.fuzzy_split_term_matches(term, fields, &mut split_work)?;
             matches = union_sorted(matches, fuzzy_split);
             retain_not_excluded(&mut matches, excluded_documents);
             highlight_group.extend(fuzzy_split_terms);
@@ -301,7 +303,6 @@ impl RawSearchEngine {
         term: &str,
         fields: QueryFields,
         work: &mut SplitWorkBudget,
-        cache: &mut BlockCache,
     ) -> Result<(Vec<DocMatch>, Vec<String>)> {
         let mut loose_alternatives = Vec::new();
         let mut loose_highlight_terms = Vec::new();
@@ -331,9 +332,11 @@ impl RawSearchEngine {
                         candidate.set_exact_mask(0);
                     }
                     let mut phrase_matches = matches.clone();
-                    let phrase =
-                        format!("{} {}", left_candidate.highlight, right_candidate.highlight);
-                    self.retain_phrase_matches(&mut phrase_matches, &phrase, cache)?;
+                    self.retain_adjacent_split_matches(
+                        &mut phrase_matches,
+                        left_candidate,
+                        right_candidate,
+                    )?;
                     if !phrase_matches.is_empty() {
                         phrase_alternatives.push(phrase_matches);
                         phrase_highlight_terms.push(left_candidate.highlight.clone());
@@ -353,6 +356,83 @@ impl RawSearchEngine {
         } else {
             Ok((union_all(phrase_alternatives), phrase_highlight_terms))
         }
+    }
+
+    /// Keeps the pair's matches whose title or text holds the two components
+    /// as adjacent tokens, and adds the phrase bonus. This is the adjacency
+    /// that ranks the spaced query and the exact compact split, read from the
+    /// bigram sidecar, or from the position streams when the sidecar does not
+    /// cover the pair, instead of decoding every candidate's stored document.
+    fn retain_adjacent_split_matches(
+        &self,
+        matches: &mut Vec<DocMatch>,
+        left: &SplitComponent,
+        right: &SplitComponent,
+    ) -> Result<()> {
+        let mut documents = Vec::with_capacity(matches.len());
+        let mut videos = Vec::with_capacity(matches.len());
+        for candidate in matches.iter() {
+            documents.push(candidate.document());
+            videos.push(self.inner.metadata.document(candidate.document())?.video);
+        }
+        documents.sort_unstable();
+        documents.dedup();
+        videos.sort_unstable();
+        videos.dedup();
+        let (text, title) = self.adjacent_pair_targets(left, right, &documents, &videos)?;
+        let mut retained = Vec::with_capacity(matches.len());
+        for mut candidate in matches.drain(..) {
+            let text_matches = text.binary_search(&candidate.document()).is_ok();
+            let video = self.inner.metadata.document(candidate.document())?.video;
+            if text_matches || title.binary_search(&video).is_ok() {
+                candidate.score += SPLIT_PHRASE_BONUS;
+                candidate.set_matches_text(text_matches);
+                retained.push(candidate);
+            }
+        }
+        *matches = retained;
+        Ok(())
+    }
+
+    /// Sorted text documents and title videos, among `documents` and `videos`,
+    /// in which `left` is immediately followed by `right`.
+    fn adjacent_pair_targets(
+        &self,
+        left: &SplitComponent,
+        right: &SplitComponent,
+        documents: &[u32],
+        videos: &[u32],
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let key = bigram::BigramKey::new(left.entry.term, right.entry.term);
+        // The sidecar indexes pairs of distinct terms; a covered pair with no
+        // entry has no adjacency, as in `try_apply_exact_bigram`.
+        if left.entry.term != right.entry.term
+            && let (Some(text_index), Some(title_index)) =
+                (&self.inner.text_bigrams, &self.inner.title_bigrams)
+            && text_index.covers(key)?
+            && title_index.covers(key)?
+        {
+            let mut postings = Vec::new();
+            text_index.lookup_targets_into(key, documents, &mut postings)?;
+            let mut text = postings
+                .iter()
+                .map(|posting| posting.document)
+                .collect::<Vec<_>>();
+            title_index.lookup_targets_into(key, videos, &mut postings)?;
+            let mut title = postings
+                .iter()
+                .map(|posting| posting.document)
+                .collect::<Vec<_>>();
+            text.sort_unstable();
+            title.sort_unstable();
+            return Ok((text, title));
+        }
+        let phrase = [left.highlight.clone(), right.highlight.clone()];
+        let mut text = self.phrase_ids_for_field(&phrase, IndexedField::Text, documents, 0)?;
+        let mut title = self.phrase_ids_for_field(&phrase, IndexedField::Title, videos, 0)?;
+        text.sort_unstable();
+        title.sort_unstable();
+        Ok((text, title))
     }
 
     /// Intersects the postings of one split pair, charging its work to `work`.
