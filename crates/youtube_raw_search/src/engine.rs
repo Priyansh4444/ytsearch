@@ -1638,35 +1638,6 @@ impl RawSearchEngine {
         Ok((union_all(alternatives), highlight_terms))
     }
 
-    fn retain_phrase_matches(
-        &self,
-        matches: &mut Vec<DocMatch>,
-        phrase: &str,
-        cache: &mut BlockCache,
-    ) -> Result<()> {
-        let phrase = phrase.to_ascii_lowercase();
-        let mut retained = Vec::with_capacity(matches.len());
-        for candidate in matches.drain(..) {
-            let document = self.document_value(candidate.document(), cache)?;
-            let title_matches = document
-                .get("title")
-                .and_then(Value::as_str)
-                .is_some_and(|value| value.to_ascii_lowercase().contains(&phrase));
-            let text_matches = document
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|value| value.to_ascii_lowercase().contains(&phrase));
-            if title_matches || text_matches {
-                let mut candidate = candidate;
-                candidate.score += 8.0;
-                candidate.set_matches_text(text_matches);
-                retained.push(candidate);
-            }
-        }
-        *matches = retained;
-        Ok(())
-    }
-
     fn try_stream_broad_grouped(
         &self,
         params: &SearchParams,
