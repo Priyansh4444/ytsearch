@@ -1,0 +1,45 @@
+name: Browser performance trace
+
+# Reports, never gates: traces style recalc, layout and paint for the home
+# swarm and the results page, base branch against this change, and writes the
+# table to the run's summary. Run it by hand on any branch from the Actions tab.
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "index.html"
+      - "package.json"
+      - "bun.lock"
+      - "scripts/perf-trace.*"
+      - ".github/workflows/perf-trace.yml"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Ref to compare against
+        default: master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-trace-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Install Chromium
+        run: bunx playwright install --with-deps chromium
+      - name: Trace
+        env:
+          BASE_REF: origin/${{ github.base_ref || inputs.base || 'master' }}
+        run: scripts/perf-trace.sh "$BASE_REF"
