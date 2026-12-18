@@ -31,7 +31,12 @@ export const ChannelPicker: Component<{
       if (!stage) return;
       const bounds = stage.getBoundingClientRect();
       // Narrow screens show a grid, which has no ring positions to pull.
-      if (bounds.width < 640) return;
+      if (bounds.width < 640) {
+        // Inline `translate` would outlive the switch to the grid, so let go.
+        for (const element of activeElements) resetMagnet(element);
+        activeElements.clear();
+        return;
+      }
       // Only the glow's own `translate` changes per frame. Writing the cursor
       // into an inherited custom property on the stage made the browser
       // recompute the style of every avatar and label below it, and moving the
@@ -50,8 +55,7 @@ export const ChannelPicker: Component<{
         if (offset.x === 0 && offset.y === 0) continue;
         nextActiveElements.add(element);
         element.style.willChange = "transform";
-        element.style.setProperty("--magnet-x", `${offset.x}px`);
-        element.style.setProperty("--magnet-y", `${offset.y}px`);
+        element.style.translate = `${offset.x}px ${offset.y}px`;
       }
       for (const element of activeElements) {
         if (nextActiveElements.has(element)) continue;
@@ -139,6 +143,5 @@ function positionChannels(channels: IndexedChannel[]): SwarmItem[] {
 
 function resetMagnet(element: HTMLAnchorElement) {
   element.style.removeProperty("will-change");
-  element.style.setProperty("--magnet-x", "0px");
-  element.style.setProperty("--magnet-y", "0px");
+  element.style.translate = "0px 0px";
 }
