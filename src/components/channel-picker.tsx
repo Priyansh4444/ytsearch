@@ -20,6 +20,7 @@ export const ChannelPicker: Component<{
   const swarm = createMemo(() => positionChannels(props.channels ?? []));
   const itemElements = new Map<string, HTMLAnchorElement>();
   let stage: HTMLDivElement | undefined;
+  let glow: HTMLDivElement | undefined;
   let animationFrame: number | undefined;
   let activeElements = new Set<HTMLAnchorElement>();
 
@@ -30,10 +31,20 @@ export const ChannelPicker: Component<{
       if (!stage) return;
       const bounds = stage.getBoundingClientRect();
       // Narrow screens show a grid, which has no ring positions to pull.
-      if (bounds.width < 640) return;
-      stage.dataset.cursorActive = "true";
-      stage.style.setProperty("--cursor-x", `${event.clientX - bounds.left}px`);
-      stage.style.setProperty("--cursor-y", `${event.clientY - bounds.top}px`);
+      if (bounds.width < 640) {
+        // Inline `translate` would outlive the switch to the grid, so let go.
+        for (const element of activeElements) resetMagnet(element);
+        activeElements.clear();
+        return;
+      }
+      // Only the glow's own `translate` changes per frame. Writing the cursor
+      // into an inherited custom property on the stage made the browser
+      // recompute the style of every avatar and label below it, and moving the
+      // glow with `inset` forced a layout, on every pointer frame.
+      if (stage.dataset.cursorActive !== "true") stage.dataset.cursorActive = "true";
+      if (glow) {
+        glow.style.translate = `${event.clientX - bounds.left}px ${event.clientY - bounds.top}px`;
+      }
       const nextActiveElements = new Set<HTMLAnchorElement>();
       for (const item of swarm()) {
         const element = itemElements.get(item.channel.id);
@@ -43,9 +54,8 @@ export const ChannelPicker: Component<{
         const offset = magneticOffset(event.clientX - centerX, event.clientY - centerY);
         if (offset.x === 0 && offset.y === 0) continue;
         nextActiveElements.add(element);
-        element.style.willChange = "transform";
-        element.style.setProperty("--magnet-x", `${offset.x}px`);
-        element.style.setProperty("--magnet-y", `${offset.y}px`);
+        element.style.willChange = "translate";
+        element.style.translate = `${offset.x}px ${offset.y}px`;
       }
       for (const element of activeElements) {
         if (nextActiveElements.has(element)) continue;
@@ -98,6 +108,7 @@ export const ChannelPicker: Component<{
         aria-label="Choose a YouTube channel"
         aria-hidden={props.visible ? "false" : "true"}
       >
+        <div ref={(element) => (glow = element)} class="channel-swarm-glow" aria-hidden="true" />
         <For each={swarm()}>
           {(item) => (
             <a
@@ -132,6 +143,5 @@ function positionChannels(channels: IndexedChannel[]): SwarmItem[] {
 
 function resetMagnet(element: HTMLAnchorElement) {
   element.style.removeProperty("will-change");
-  element.style.setProperty("--magnet-x", "0px");
-  element.style.setProperty("--magnet-y", "0px");
+  element.style.translate = "0px 0px";
 }
