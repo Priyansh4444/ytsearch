@@ -756,17 +756,30 @@ impl RawSearchEngine {
         idf: f32,
         contributions: &mut [TargetContribution],
     ) -> Result<()> {
-        let mut targets_by_video = HashMap::<u32, Vec<usize>>::new();
+        // Title postings arrive in non-decreasing video order, so a merge
+        // against targets sorted by video replaces a hash lookup per posting.
+        let mut targets_by_video = Vec::with_capacity(targets.len());
         for (index, target) in targets.iter().enumerate() {
             let video = self.inner.metadata.document(target.document())?.video;
-            targets_by_video.entry(video).or_default().push(index);
+            targets_by_video.push((video, index));
         }
+        targets_by_video.sort_unstable();
+        let mut pending = targets_by_video.as_slice();
         self.visit_title_postings(entry, fields.prioritize_position, |posting| {
-            let Some(indices) = targets_by_video.get(&posting.video) else {
+            while let Some((&(video, _), rest)) = pending.split_first()
+                && video < posting.video
+            {
+                pending = rest;
+            }
+            let mut indices = pending
+                .iter()
+                .take_while(|&&(video, _)| video == posting.video)
+                .peekable();
+            if indices.peek().is_none() {
                 return Ok(());
-            };
+            }
             let score = posting.score(idf, fields.prioritize_position);
-            for &index in indices {
+            for &(_, index) in indices {
                 let contribution = &mut contributions[index];
                 contribution.score += score;
                 contribution.exact_mask |= fields.exact_mask;
