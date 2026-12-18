@@ -51,6 +51,28 @@ const MAX_POSTING_SHARD_BYTES: u64 = 256 * 1024 * 1024;
 // stream.
 const MAX_BIGRAM_SHARD_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_BIGRAM_TERM_DOCUMENTS: u32 = 50_000;
+
+// Tests compare the position scan with the bigram phrase path. Production
+// search always uses the bigram path when a covered pair proves adjacency.
+#[cfg(test)]
+thread_local! {
+    static PHRASE_BIGRAM_FAST_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn set_phrase_bigram_fast_path(enabled: bool) {
+    PHRASE_BIGRAM_FAST_PATH.set(enabled);
+}
+
+#[cfg(not(test))]
+const fn phrase_bigram_fast_path_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn phrase_bigram_fast_path_enabled() -> bool {
+    PHRASE_BIGRAM_FAST_PATH.get()
+}
 const DOCUMENT_RECORD_SPOOL_FILE: &str = ".documents.meta.spool";
 const DOCUMENTS_FILE: &str = "documents.blocks";
 const METADATA_FILE: &str = "documents.meta";
@@ -862,9 +884,62 @@ impl RawSearchEngine {
         targets: &[u32],
         slop: u8,
     ) -> Result<Vec<u32>> {
+        if slop == 0
+            && phrase.len() == 2
+            && phrase_bigram_fast_path_enabled()
+            && let Some(ids) = self.exact_bigram_phrase_ids(phrase, field, targets)?
+        {
+            return Ok(ids);
+        }
         self.evaluate_positions_for_field(phrase, field, targets, |target, cursors| {
             ordered_phrase_positions_match(cursors, slop).then_some(target)
         })
+    }
+
+    /// Document or video ids where `phrase` is an exact adjacent pair.
+    ///
+    /// `None` means the sidecar does not cover the pair, so the caller must
+    /// read positions. `Some` is authoritative, including an empty vec when a
+    /// covered pair has no adjacent hits.
+    fn exact_bigram_phrase_ids(
+        &self,
+        phrase: &[String],
+        field: IndexedField,
+        targets: &[u32],
+    ) -> Result<Option<Vec<u32>>> {
+        if targets.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let index = match field {
+            IndexedField::Text => self.inner.text_bigrams.as_ref(),
+            IndexedField::Title => self.inner.title_bigrams.as_ref(),
+        };
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let Some(left_term) = phrase.first() else {
+            return Ok(None);
+        };
+        let Some(right_term) = phrase.get(1) else {
+            return Ok(None);
+        };
+        let Some(left) = self.inner.lexicon.lookup(left_term)? else {
+            return Ok(None);
+        };
+        let Some(right) = self.inner.lexicon.lookup(right_term)? else {
+            return Ok(None);
+        };
+        let key = bigram::BigramKey::new(left.term, right.term);
+        if !index.covers(key)? {
+            return Ok(None);
+        }
+        let mut postings = Vec::new();
+        index.lookup_targets_into(key, targets, &mut postings)?;
+        let mut ids = Vec::with_capacity(postings.len());
+        for posting in postings {
+            ids.push(posting.document);
+        }
+        Ok(Some(ids))
     }
 
     fn position_windows_for_field(
