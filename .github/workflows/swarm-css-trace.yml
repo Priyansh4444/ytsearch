@@ -1,0 +1,41 @@
+name: Swarm CSS trace
+
+# Measurement only: compares style recalc, layout and paint for a pointer
+# sweep over the home channel swarm between master and the change branch.
+on:
+  push:
+    branches: [perf/swarm-measure]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Install Chromium
+        run: bunx playwright install --with-deps chromium
+      - name: Build both sides
+        run: |
+          node ./node_modules/vite/bin/vite.js build --outDir /tmp/after --emptyOutDir
+          git checkout origin/master -- src index.html
+          node ./node_modules/vite/bin/vite.js build --outDir /tmp/before --emptyOutDir
+          git checkout HEAD -- src index.html
+          ls -la /tmp/before/assets /tmp/after/assets
+      - name: Trace
+        run: |
+          node ./node_modules/vite/bin/vite.js preview --outDir /tmp/before --host 127.0.0.1 --port 4301 --strictPort &
+          node ./node_modules/vite/bin/vite.js preview --outDir /tmp/after --host 127.0.0.1 --port 4302 --strictPort &
+          for port in 4301 4302; do
+            for _ in $(seq 1 100); do curl -fs "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.2; done
+          done
+          node scripts/perf/swarm-trace.mjs before=http://127.0.0.1:4301 after=http://127.0.0.1:4302
