@@ -27,6 +27,7 @@
     "test:worker": "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV=false vitest run --config vitest.worker.config.ts",
     "test:e2e": "scripts/run-playwright.sh",
     "perf:frontend": "bun run build && bun scripts/check-frontend-performance.ts",
+    "perf:trace": "scripts/perf-trace.sh",
     "perf:bundle": "bun scripts/check-bundle-performance.ts",
     "perf:worker": "bun scripts/check-worker-performance.ts",
     "check": "scripts/check-all.sh",

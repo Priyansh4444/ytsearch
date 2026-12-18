@@ -42,7 +42,11 @@ bun run hooks:install     # run the fast gate before each commit
 
 Useful focused commands: `bun run test:frontend:watch`, `bun run check:responsive`
 (mocked browser flows; run `bunx playwright install chromium` once), and
-`bun run perf:frontend` (measures the deployed site). For UI work on real data
+`bun run perf:frontend` (measures the deployed site). For CSS or interaction changes,
+`bun run perf:trace [base-ref]` builds the base (default `origin/master`) and your working
+tree and compares elements restyled, layout, paint and main-thread time in Chromium; pull
+requests that touch the front end get the same table in the "Browser performance trace" run's
+summary. For UI work on real data
 without a local backend, run
 `YTSEARCH_DEV_API=https://ytsearch-api-raw-production.fly.dev bun run dev`. For local deployment
 changes, also verify the clean Compose path and health checks in the
