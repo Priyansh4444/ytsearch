@@ -800,8 +800,20 @@ impl RawSearchEngine {
         fields: QueryFields,
         excluded_documents: &[u32],
     ) -> Result<Value> {
-        let exact_term_matches = self.exact_term_matches(&parsed.terms, fields)?;
-        let mut matches = intersect_all_borrowed(&exact_term_matches);
+        let matches = self.exact_conjunction(&parsed.terms, fields)?;
+        self.complete_quoted(params, parsed, fields, excluded_documents, matches)
+    }
+
+    /// Phrase-filters `matches` and renders them. Shared by the streaming
+    /// conjunction and the materialized parity check.
+    fn complete_quoted(
+        &self,
+        params: &SearchParams,
+        parsed: ParsedQuery,
+        fields: QueryFields,
+        excluded_documents: &[u32],
+        mut matches: Vec<DocMatch>,
+    ) -> Result<Value> {
         retain_not_excluded(&mut matches, excluded_documents);
         let phrase_slop = params.phrase_slop.unwrap_or(0);
         for phrase in &parsed.phrases {
@@ -1295,14 +1307,7 @@ impl RawSearchEngine {
     ) -> Result<Vec<Vec<DocMatch>>> {
         let mut term_matches = Vec::with_capacity(terms.len());
         for (index, term) in terms.iter().enumerate() {
-            let exact_mask = 1 << (3 - index.min(3));
-            term_matches.push(self.matches_for_term(
-                term,
-                QueryFields {
-                    exact_mask,
-                    ..fields
-                },
-            )?);
+            term_matches.push(self.matches_for_term(term, fields_for_term(fields, index))?);
         }
         Ok(term_matches)
     }
@@ -1343,20 +1348,16 @@ impl RawSearchEngine {
         phrase: &[String],
         fields: QueryFields,
     ) -> Result<Vec<u32>> {
-        let mut term_matches = Vec::with_capacity(phrase.len());
-        for (index, term) in phrase.iter().enumerate() {
-            if phrase[..index].contains(term) {
+        let mut terms = Vec::with_capacity(phrase.len());
+        for term in phrase {
+            if terms.iter().any(|seen| seen == term) {
                 continue;
             }
-            term_matches.push(self.matches_for_term(
-                term,
-                QueryFields {
-                    exact_mask: 0,
-                    ..fields
-                },
-            )?);
+            terms.push(term.clone());
         }
-        let candidates = intersect_all_borrowed(&term_matches);
+        // Document identity does not depend on the exact-match bit. Streaming
+        // the distinct terms avoids materializing each excluded posting list.
+        let candidates = self.exact_conjunction(&terms, fields)?;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -1570,6 +1571,23 @@ impl RawSearchEngine {
             ));
         }
         Ok(())
+    }
+
+    /// Documents whose video title contains `entry`. Title postings name
+    /// videos; each video contributes its whole document run.
+    fn title_document_count(&self, entry: TermEntry) -> Result<u64> {
+        let mut documents = 0_u64;
+        self.visit_title_postings(entry, false, |posting| {
+            let video_index = usize::try_from(posting.video)
+                .map_err(|_| Error::Corrupt("title posting video is out of bounds".to_string()))?;
+            let video = self.inner.videos.get(video_index).ok_or_else(|| {
+                Error::Corrupt("title posting video is out of bounds".to_string())
+            })?;
+            let count = u64::try_from(video.documents.len()).unwrap_or(u64::MAX);
+            documents = documents.saturating_add(count);
+            Ok(())
+        })?;
+        Ok(documents)
     }
 
     fn postings_range(&self, offset: usize, length: usize) -> Result<&[u8]> {

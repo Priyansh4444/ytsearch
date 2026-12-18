@@ -85,6 +85,16 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Facts
 
+Measured 2026-12-18: a quoted query proves which term has the shortest match
+list, decodes that list, and probes the others at the surviving documents.
+Schema-9 checkpoints are used only when they are already resident and the
+targets are sparser than one posting block (128). On a 40,000-document
+schema-9 index, `"the design manual"` kept the same response checksum.
+Retained posting memory went from 531,600 bytes to 1,200 bytes (heap 532,864
+to 1,248 bytes; RSS about 944 KB to 4 KB). Warm search time went from 270 µs
+to 27 µs. A borrowed JSONL parse of 4,000 lines took 817 µs and the owned
+tree took 1,391 µs. Index build spends the rest of its time after that parse.
+
 Measured 2026-11-16 administrative I/O: a production Tokio worker blocked in
 SQLite `pread64` while health requests queued. Bulk mutation summaries need a
 covering index because their scalar columns follow large chunk BLOBs; completed
