@@ -2484,7 +2484,7 @@ fn engagement_normalization_is_bounded_and_handles_missing_metrics() {
         view_count: 1_000,
         like_count: 100,
         comment_count: 10,
-        documents: Vec::new(),
+        documents: video_documents::VideoDocuments::default(),
     };
     assert!((normalized_engagement(&video, &manifest) - 1.0).abs() < f32::EPSILON);
     assert_eq!(normalized_log(0, 0), 0.0);

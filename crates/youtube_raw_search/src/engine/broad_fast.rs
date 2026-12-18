@@ -154,12 +154,18 @@ impl DocumentBits {
 }
 
 /// Marks `documents` (ascending), filling contiguous runs by word.
-fn set_video_documents(bits: &mut DocumentBits, documents: &[u32]) {
-    match (documents.first(), documents.last()) {
-        (Some(&first), Some(&last)) if (last - first) as usize + 1 == documents.len() => {
-            bits.set_range(first..last + 1);
+fn set_video_documents(bits: &mut DocumentBits, documents: &video_documents::VideoDocuments) {
+    match documents {
+        video_documents::VideoDocuments::Run(run) => {
+            if !run.is_empty() {
+                bits.set_range(run.clone());
+            }
         }
-        _ => documents.iter().for_each(|&document| bits.set(document)),
+        video_documents::VideoDocuments::List(list) => {
+            for &document in list {
+                bits.set(document);
+            }
+        }
     }
 }
 
@@ -470,7 +476,7 @@ impl RawSearchEngine {
                 for (video, score) in self.title_video_scores(alternative)? {
                     let video_documents = &self.inner.videos[video as usize].documents;
                     set_video_documents(&mut plan_title, video_documents);
-                    let (Some(&first), Some(&last)) =
+                    let (Some(first), Some(last)) =
                         (video_documents.first(), video_documents.last())
                     else {
                         continue;
@@ -769,18 +775,7 @@ impl RawSearchEngine {
     ) -> Result<Vec<VideoMatches>> {
         let mut runs = Vec::new();
         for &video in videos {
-            let documents = &self.inner.videos[video as usize].documents;
-            let mut index = 0;
-            while index < documents.len() {
-                let start = documents[index];
-                let mut end = start + 1;
-                index += 1;
-                while documents.get(index) == Some(&end) {
-                    end += 1;
-                    index += 1;
-                }
-                runs.push(start..end);
-            }
+            self.video_meta(video)?.documents.extend_runs(&mut runs);
         }
         runs.sort_unstable_by_key(|run| run.start);
         let mut slots = self.empty_group_slots();

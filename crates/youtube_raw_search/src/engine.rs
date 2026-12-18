@@ -170,7 +170,7 @@ struct VideoMeta {
     like_count: u64,
     #[serde(default)]
     comment_count: u64,
-    documents: Vec<u32>,
+    documents: video_documents::VideoDocuments,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -214,6 +214,7 @@ mod skips;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod video_documents;
 
 pub use accelerators::accelerate_generation;
 #[cfg(test)]
@@ -1517,7 +1518,7 @@ impl RawSearchEngine {
         );
         self.visit_title_postings(entry, prioritize_position, |posting| {
             let score = posting.score(idf, prioritize_position);
-            for &document in &self.inner.videos[posting.video as usize].documents {
+            for document in self.video_meta(posting.video)?.documents.iter() {
                 matches.push(DocMatch::with_exact_mask(
                     document, score, false, exact_mask,
                 ));
@@ -2102,20 +2103,19 @@ impl RawSearchEngine {
         let (offset, limit) = result_window(params);
         let mut cache = BlockCache::default();
         if params.group_by.as_deref() == Some("video_id") {
-            let mut videos = self
-                .inner
-                .videos
-                .iter()
-                .enumerate()
-                .filter(|(_, video)| {
-                    video_matches_filter(video, filter)
-                        && video
-                            .documents
-                            .iter()
-                            .any(|document| excluded_documents.binary_search(document).is_err())
-                })
-                .map(|(index, _)| index as u32)
-                .collect::<Vec<_>>();
+            let mut videos =
+                self.inner
+                    .videos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, video)| {
+                        video_matches_filter(video, filter)
+                            && video.documents.iter().any(|document| {
+                                excluded_documents.binary_search(&document).is_err()
+                            })
+                    })
+                    .map(|(index, _)| index as u32)
+                    .collect::<Vec<_>>();
             videos.sort_unstable_by(|left, right| {
                 let left = &self.inner.videos[*left as usize];
                 let right = &self.inner.videos[*right as usize];
@@ -2137,7 +2137,7 @@ impl RawSearchEngine {
             for video_id in videos.into_iter().skip(offset).take(limit) {
                 let video = &self.inner.videos[video_id as usize];
                 let mut hits = Vec::with_capacity(hits_per_group);
-                for &document in video
+                for document in video
                     .documents
                     .iter()
                     .filter(|document| excluded_documents.binary_search(document).is_err())
@@ -2201,6 +2201,14 @@ impl RawSearchEngine {
 
     /// Returns a document's metadata record and the video it belongs to.
     #[inline]
+    /// A video's metadata; an ID outside the video table is corruption.
+    fn video_meta(&self, video: u32) -> Result<&VideoMeta> {
+        usize::try_from(video)
+            .ok()
+            .and_then(|video| self.inner.videos.get(video))
+            .ok_or_else(|| Error::Corrupt("video ID is outside the video table".to_string()))
+    }
+
     fn document_video(&self, document: u32) -> Result<(DocumentRecord, &VideoMeta)> {
         let record = self.inner.metadata.document(document)?;
         let video = self
