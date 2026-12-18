@@ -54,7 +54,7 @@ export const ChannelPicker: Component<{
         const offset = magneticOffset(event.clientX - centerX, event.clientY - centerY);
         if (offset.x === 0 && offset.y === 0) continue;
         nextActiveElements.add(element);
-        element.style.willChange = "transform";
+        element.style.willChange = "translate";
         element.style.translate = `${offset.x}px ${offset.y}px`;
       }
       for (const element of activeElements) {
