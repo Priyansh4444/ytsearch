@@ -636,7 +636,8 @@ pub(super) fn minimum_position_window_slices(positions: &[&[u32]]) -> Option<Pos
     if positions.len() < 2 || positions.iter().any(|values| values.is_empty()) {
         return None;
     }
-    let mut indices = vec![0_usize; positions.len()];
+    let mut indices: SmallVec<[usize; MAX_PROXIMITY_TOKENS]> =
+        std::iter::repeat_n(0, positions.len()).collect();
     let mut best: Option<PositionalWindow> = None;
     loop {
         let mut minimum = (0_usize, u32::MAX);
