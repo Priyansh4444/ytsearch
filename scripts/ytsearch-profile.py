@@ -60,7 +60,9 @@ def inspect(binary, symbol):
         for line in process.stdout:
             if re.match(r"^\s*[0-9a-f]+:\s+\S+", line):
                 instruction_count += 1
-                registers.update(set(re.findall(r"%?(xmm|ymm|zmm)\d+\b", line)))
+                # Binutils defaults to AT&T syntax on x86. Ignore comments and symbols.
+                instruction = re.sub(r"<[^>]*>", "", line.split("#", 1)[0])
+                registers.update(set(re.findall(r"%(xmm|ymm|zmm)\d+\b", instruction)))
         if process.wait() != 0:
             raise SystemExit("objdump failed")
     if not instruction_count:
