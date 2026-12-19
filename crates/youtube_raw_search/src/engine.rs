@@ -215,6 +215,18 @@ mod query_support;
 mod single_token;
 mod skips;
 mod storage;
+/// A JSON object that takes ownership of its values. `json!` copies every
+/// interpolated `Value` through `to_value`, which deep-copied each hit's
+/// document, and every hit again inside its group.
+fn json_object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests;
 mod video_documents;
@@ -1205,7 +1217,7 @@ impl RawSearchEngine {
             let positions = slots
                 .iter()
                 .map(|&slot| cursors[slot].positions.as_slice())
-                .collect::<Vec<_>>();
+                .collect::<SmallVec<[&[u32]; MAX_PROXIMITY_TOKENS]>>();
             if let Some(value) = evaluate(target, &positions) {
                 output.push(value);
             }
@@ -1918,18 +1930,18 @@ impl RawSearchEngine {
             for document in group.documents {
                 hits.push(self.hit_value(document.document(), highlight_groups, cache)?);
             }
-            grouped_hits.push(json!({
-                "group_key": [video_id],
-                "found": group_found,
-                "hits": hits,
-            }));
+            grouped_hits.push(json_object([
+                ("group_key", json!([video_id])),
+                ("found", json!(group_found)),
+                ("hits", Value::Array(hits)),
+            ]));
         }
-        Ok(json!({
-            "found": found,
-            "total_moments": total_moments,
-            "out_of": self.inner.manifest.documents,
-            "grouped_hits": grouped_hits,
-        }))
+        Ok(json_object([
+            ("found", json!(found)),
+            ("total_moments", json!(total_moments)),
+            ("out_of", json!(self.inner.manifest.documents)),
+            ("grouped_hits", Value::Array(grouped_hits)),
+        ]))
     }
 
     fn format_matches(
@@ -2026,12 +2038,12 @@ impl RawSearchEngine {
         for candidate in matches.into_iter().skip(offset).take(limit) {
             hits.push(self.hit_value(candidate.document(), highlight_groups, cache)?);
         }
-        Ok(json!({
-            "found": found,
-            "total_moments": total_moments,
-            "out_of": self.inner.manifest.documents,
-            "hits": hits,
-        }))
+        Ok(json_object([
+            ("found", json!(found)),
+            ("total_moments", json!(total_moments)),
+            ("out_of", json!(self.inner.manifest.documents)),
+            ("hits", Value::Array(hits)),
+        ]))
     }
 
     fn sort_group_window(
@@ -2119,18 +2131,18 @@ impl RawSearchEngine {
                 {
                     hits.push(self.hit_value(document, &[], &mut cache)?);
                 }
-                grouped_hits.push(json!({
-                    "group_key": [video.id],
-                    "found": 1,
-                    "hits": hits,
-                }));
+                grouped_hits.push(json_object([
+                    ("group_key", json!([video.id])),
+                    ("found", json!(1)),
+                    ("hits", Value::Array(hits)),
+                ]));
             }
-            return Ok(json!({
-                "found": found,
-                "total_moments": found,
-                "out_of": self.inner.manifest.documents,
-                "grouped_hits": grouped_hits,
-            }));
+            return Ok(json_object([
+                ("found", json!(found)),
+                ("total_moments", json!(found)),
+                ("out_of", json!(self.inner.manifest.documents)),
+                ("grouped_hits", Value::Array(grouped_hits)),
+            ]));
         }
 
         let mut documents = (0..self.inner.manifest.documents)
@@ -2165,12 +2177,12 @@ impl RawSearchEngine {
         for document in documents.into_iter().skip(offset).take(limit) {
             hits.push(self.hit_value(document, &[], &mut cache)?);
         }
-        Ok(json!({
-            "found": found,
-            "total_moments": found,
-            "out_of": self.inner.manifest.documents,
-            "hits": hits,
-        }))
+        Ok(json_object([
+            ("found", json!(found)),
+            ("total_moments", json!(found)),
+            ("out_of", json!(self.inner.manifest.documents)),
+            ("hits", Value::Array(hits)),
+        ]))
     }
 
     /// Returns a document's metadata record and the video it belongs to.
@@ -2231,7 +2243,10 @@ impl RawSearchEngine {
         {
             highlights.push(json!({ "field": "title", "snippet": snippet }));
         }
-        Ok(json!({ "document": source, "highlights": highlights }))
+        Ok(json_object([
+            ("document", source),
+            ("highlights", Value::Array(highlights)),
+        ]))
     }
 
     fn document_value(&self, document: u32, cache: &mut BlockCache) -> Result<Value> {
