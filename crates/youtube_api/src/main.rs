@@ -534,6 +534,8 @@ async fn youtubers_handler(State(state): State<Arc<AppState>>) -> Result<Respons
     ))
 }
 
+const MAX_IMAGE_BYTES: usize = 2_000_000;
+
 async fn channel_image_handler(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<String>,
@@ -548,7 +550,6 @@ async fn channel_image_handler(
         .await?;
     let avatar_url = resized_youtube_image_url(&avatar_url, 96);
 
-    const MAX_IMAGE_BYTES: usize = 2_000_000;
     let mut upstream = state
         .image_http
         .get(avatar_url)
@@ -567,10 +568,9 @@ async fn channel_image_handler(
         })
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("image/jpeg"));
-    if upstream
-        .content_length()
-        .is_some_and(|length| length > MAX_IMAGE_BYTES as u64)
-    {
+    if upstream.content_length().is_some_and(|length| {
+        !usize::try_from(length).is_ok_and(|length| length <= MAX_IMAGE_BYTES)
+    }) {
         return Err(ApiError::ChannelImage("image is too large".to_string()));
     }
     let mut bytes = Vec::new();
@@ -579,7 +579,7 @@ async fn channel_image_handler(
         .await
         .map_err(|error| ApiError::ChannelImage(format!("body failed: {error}")))?
     {
-        if chunk.len() > MAX_IMAGE_BYTES - bytes.len() {
+        if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
             return Err(ApiError::ChannelImage("image is too large".to_string()));
         }
         bytes.extend_from_slice(&chunk);

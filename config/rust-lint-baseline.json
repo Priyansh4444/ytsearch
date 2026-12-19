@@ -1079,7 +1079,7 @@
             "source": "async fn search_handler( State(state): State<Arc<AppState>>, headers: HeaderMap, Query(params): Query<SearchParams>, ) -> Result<Response, ApiError> {"
           }
         ],
-        "message": "this function has too many lines (205/100)",
+        "message": "this function has too many lines (202/100)",
         "rule": "clippy::too_many_lines"
       },
       "count": 2
