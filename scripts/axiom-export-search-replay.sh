@@ -1,4 +1,6 @@
 #!/usr/bin/env sh
+# Historical raw-query events only; new search telemetry may omit query text.
+# For schema comparisons use: scripts/raw-schema-differential.sh --fixture ...
 set -eu
 
 # Export distinct production Raw searches as a private replay dataset.
