@@ -1,5 +1,26 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static BIGRAM_DOCUMENT_MINIMUM: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(MIN_BIGRAM_TERM_DOCUMENTS) };
+}
+
+#[cfg(test)]
+pub fn set_bigram_document_minimum(minimum: u32) {
+    BIGRAM_DOCUMENT_MINIMUM.set(minimum);
+}
+
+#[cfg(not(test))]
+const fn bigram_document_minimum() -> u32 {
+    MIN_BIGRAM_TERM_DOCUMENTS
+}
+
+#[cfg(test)]
+fn bigram_document_minimum() -> u32 {
+    BIGRAM_DOCUMENT_MINIMUM.get()
+}
+
 #[derive(Default)]
 struct TermBuild {
     text: Vec<BuildPosting>,
@@ -411,7 +432,7 @@ where
     let mut bigram_spool_writer = ShardSpoolWriter::create(bigram_spool.path())?;
     let covered_terms = lexicon
         .iter()
-        .filter(|entry| safe_document_frequency((0, entry)) > MIN_BIGRAM_TERM_DOCUMENTS)
+        .filter(|entry| safe_document_frequency((0, entry)) > bigram_document_minimum())
         .map(|entry| entry.term.as_str())
         .collect::<HashSet<_>>();
     for (video, metadata) in videos.iter().enumerate() {
@@ -1161,7 +1182,7 @@ fn write_bigram_indexes(
         lexicon,
         documents,
         videos,
-        MIN_BIGRAM_TERM_DOCUMENTS,
+        bigram_document_minimum(),
         MAX_BIGRAM_SHARD_BYTES,
     )
 }
@@ -1859,5 +1880,38 @@ mod tests {
             fs::write(spool.path().join("partial"), b"new").unwrap();
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    #[ignore = "release timing harness; run scripts/perf/hot-paths.sh"]
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::print_stdout
+    )]
+    fn workload_token_counts() {
+        let mut texts = Vec::with_capacity(4_000);
+        for index in 0..4_000 {
+            texts.push(format!(
+                "The Rust compiler maps memory onto a compact search index {index}. \
+                 This transcript chunk keeps unicode café and punctuation, it's fast."
+            ));
+        }
+        let mut checksum = 0_u64;
+        let started = std::time::Instant::now();
+        let iters = 8_u32;
+        for _ in 0..iters {
+            for text in &texts {
+                let counts = token_counts(std::hint::black_box(text)).expect("tokens");
+                checksum = checksum.wrapping_add(u64::try_from(counts.terms.len()).unwrap_or(0));
+                checksum = checksum.wrapping_add(u64::try_from(counts.tails.len()).unwrap_or(0));
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        let unit_ns = elapsed_ms.saturating_mul(1_000_000) / u128::from(iters);
+        println!(
+            "BENCH name=token_counts elapsed_ms={elapsed_ms} iters={iters} unit_ns={unit_ns} checksum={}",
+            std::hint::black_box(checksum)
+        );
     }
 }
