@@ -915,7 +915,7 @@ async fn create_index_request(
         30,
         Duration::from_secs(60),
     )?;
-    let request = state
+    let mut request = state
         .index_queue
         .enqueue(IndexQueueItem {
             id: new_index_request_id("raw", &handle),
@@ -927,6 +927,8 @@ async fn create_index_request(
             status: "pending".to_string(),
         })
         .await?;
+    // The public acknowledgement does not contain operator notes.
+    request.note = None;
     Ok(cache_response(
         CACHE_NO_STORE,
         (
