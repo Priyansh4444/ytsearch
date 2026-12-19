@@ -54,7 +54,10 @@ const MIN_BIGRAM_TERM_DOCUMENTS: u32 = 50_000;
 const DOCUMENT_RECORD_SPOOL_FILE: &str = ".documents.meta.spool";
 const DOCUMENTS_FILE: &str = "documents.blocks";
 const METADATA_FILE: &str = "documents.meta";
-const DOCUMENTS_PER_BLOCK: usize = 64;
+// A result reads one moment, but decompresses its whole block. Sixteen keeps
+// that waste small (blocks of 64 took 30% of benchmark search time) for a
+// documents file about 1.17 times as large. Readers take any block size.
+const DOCUMENTS_PER_BLOCK: usize = 16;
 const MOMENT_COALESCE_WINDOW_MS: u32 = 20_000;
 /// Hits returned per video group when a search does not set `group_limit`.
 const DEFAULT_GROUP_LIMIT: u8 = 5;
