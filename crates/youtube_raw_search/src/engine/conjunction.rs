@@ -512,13 +512,12 @@ impl RawSearchEngine {
         for target in targets {
             let document = target.document();
             let (record, video) = self.document_video(document)?;
-            let source = self.document_value(document, block_cache)?;
-            let text_tokens = source
-                .get("text")
-                .and_then(Value::as_str)
-                .map(ordered_tokens)
+            let text = self.document_text(document, block_cache)?;
+            let text_tokens = text
+                .as_deref()
+                .map(ordered_token_slices)
                 .unwrap_or_default();
-            let title_tokens = ordered_tokens(&video.title);
+            let title_tokens = ordered_token_slices(&video.title);
             let contribution =
                 self.plan_document_contribution(plan, record, &text_tokens, &title_tokens);
             if contribution.matched {
@@ -543,13 +542,12 @@ impl RawSearchEngine {
         'documents: for target in targets {
             let document = target.document();
             let (record, video) = self.document_video(document)?;
-            let source = self.document_value(document, block_cache)?;
-            let text_tokens = source
-                .get("text")
-                .and_then(Value::as_str)
-                .map(ordered_tokens)
+            let text = self.document_text(document, block_cache)?;
+            let text_tokens = text
+                .as_deref()
+                .map(ordered_token_slices)
                 .unwrap_or_default();
-            let title_tokens = ordered_tokens(&video.title);
+            let title_tokens = ordered_token_slices(&video.title);
             let mut combined = *target;
 
             for plan in plans {
@@ -574,8 +572,8 @@ impl RawSearchEngine {
         &self,
         plan: &TermPlan,
         record: DocumentRecord,
-        text_tokens: &[String],
-        title_tokens: &[String],
+        text_tokens: &[std::borrow::Cow<'_, str>],
+        title_tokens: &[std::borrow::Cow<'_, str>],
     ) -> TargetContribution {
         let mut contribution = TargetContribution::default();
         for alternative in &plan.alternatives {
@@ -1279,7 +1277,7 @@ fn prefer_document_validation(targets: usize, remaining: &[TermPlan]) -> bool {
     estimated_postings >= document_validation_cost
 }
 
-fn token_stats(tokens: &[String], term: &str) -> Option<(u32, u32)> {
+fn token_stats(tokens: &[std::borrow::Cow<'_, str>], term: &str) -> Option<(u32, u32)> {
     let mut frequency = 0_u32;
     let mut first_position = 0_u32;
     for (position, token) in tokens.iter().enumerate() {
