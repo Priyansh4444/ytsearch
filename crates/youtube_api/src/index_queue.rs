@@ -114,9 +114,11 @@ impl IndexQueue {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(ApiError::Server(error)),
         };
+        let now = epoch_seconds();
         Ok(body
             .lines()
             .filter_map(|line| serde_json::from_str::<IndexQueueItem>(line).ok())
+            .filter(|item| !pending_expired(item, now))
             .take(limit)
             .collect())
     }
@@ -242,6 +244,11 @@ fn find_queue_item<'a>(
         .ok_or_else(|| ApiError::BadRequest("unknown index request".to_string()))
 }
 
+fn pending_expired(item: &IndexQueueItem, now: u64) -> bool {
+    const PENDING_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+    item.status == "pending" && now.saturating_sub(item.requested_at) >= PENDING_TTL_SECS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +273,7 @@ mod tests {
             id: id.to_string(),
             handle: handle.to_string(),
             note: None,
-            requested_at: 1,
+            requested_at: epoch_seconds(),
             source_backend: "raw".to_string(),
             target_backend: Some("raw".to_string()),
             status: "pending".to_string(),
@@ -308,6 +315,28 @@ mod tests {
             Err(ApiError::QueueFull)
         ));
         assert_eq!(queue.list(usize::MAX).await.expect("list queue").len(), 1);
+
+        let _ = tokio::fs::remove_file(queue.path).await;
+    }
+
+    #[tokio::test]
+    async fn expired_pending_items_free_capacity_without_removing_approved_work() {
+        let queue = test_queue("expiry", 2);
+        let mut expired = test_request("old", "@old");
+        expired.requested_at = epoch_seconds().saturating_sub(8 * 24 * 60 * 60);
+        let mut queued = expired.clone();
+        queued.id = "approved".to_string();
+        queued.status = "queued".to_string();
+        queue.write(&[expired, queued]).await.expect("seed queue");
+
+        queue
+            .enqueue(test_request("new", "@new"))
+            .await
+            .expect("reuse slot");
+        let items = queue.list(usize::MAX).await.expect("list queue");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "approved");
+        assert_eq!(items[1].id, "new");
 
         let _ = tokio::fs::remove_file(queue.path).await;
     }
