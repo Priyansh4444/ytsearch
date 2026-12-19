@@ -2235,6 +2235,36 @@ impl RawSearchEngine {
     }
 
     fn document_value(&self, document: u32, cache: &mut BlockCache) -> Result<Value> {
+        Ok(serde_json::from_slice(
+            self.document_bytes(document, cache)?,
+        )?)
+    }
+
+    /// A moment's `text`, borrowed from its decoded block where it has no
+    /// escapes. Parses only that field; a document the narrow parse rejects
+    /// (a non-string or repeated `text`) is read in full as before.
+    fn document_text<'c>(
+        &self,
+        document: u32,
+        cache: &'c mut BlockCache,
+    ) -> Result<Option<std::borrow::Cow<'c, str>>> {
+        #[derive(Deserialize)]
+        struct TextField<'a> {
+            #[serde(borrow, default)]
+            text: Option<std::borrow::Cow<'a, str>>,
+        }
+        let bytes = self.document_bytes(document, cache)?;
+        if let Ok(field) = serde_json::from_slice::<TextField<'_>>(bytes) {
+            return Ok(field.text);
+        }
+        let value: Value = serde_json::from_slice(bytes)?;
+        Ok(value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|text| std::borrow::Cow::Owned(text.to_string())))
+    }
+
+    fn document_bytes<'c>(&self, document: u32, cache: &'c mut BlockCache) -> Result<&'c [u8]> {
         let record = self.inner.metadata.document(document)?;
         if let std::collections::hash_map::Entry::Vacant(entry) = cache.blocks.entry(record.block) {
             let block = self.inner.metadata.block(record.block)?;
@@ -2270,10 +2300,9 @@ impl RawSearchEngine {
         let end = start
             .checked_add(record.length as usize)
             .ok_or_else(|| Error::Corrupt("document range overflows".to_string()))?;
-        let bytes = block
+        block
             .get(start..end)
-            .ok_or_else(|| Error::Corrupt("document extends beyond decoded block".to_string()))?;
-        Ok(serde_json::from_slice(bytes)?)
+            .ok_or_else(|| Error::Corrupt("document extends beyond decoded block".to_string()))
     }
 
     pub(crate) fn search_channels(&self, params: &SearchParams) -> Result<Value> {

@@ -548,19 +548,33 @@ fn signed_tokens(value: &str, allow_leading_exclusion: bool) -> Result<Vec<(Stri
 }
 
 pub(super) fn ordered_tokens(value: &str) -> Vec<String> {
-    let mut output = Vec::new();
-    let mut token = String::new();
-    for character in value.chars() {
-        if character.is_alphanumeric() {
-            token.extend(character.to_lowercase());
-        } else if !token.is_empty() {
-            output.push(std::mem::take(&mut token));
-        }
-    }
-    if !token.is_empty() {
-        output.push(token);
-    }
-    output
+    ordered_token_slices(value)
+        .into_iter()
+        .map(std::borrow::Cow::into_owned)
+        .collect()
+}
+
+/// The lowercased alphanumeric runs of `value`, as `ordered_tokens` gives
+/// them. A run that is ASCII with no capital letter is borrowed from `value`,
+/// so most transcript words cost no allocation.
+pub(super) fn ordered_token_slices(value: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    value
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            if token.is_ascii() {
+                if token.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    std::borrow::Cow::Owned(token.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(token)
+                }
+            } else {
+                // Per character, as the index does: `str::to_lowercase` would
+                // give a word-final sigma its final form.
+                std::borrow::Cow::Owned(token.chars().flat_map(char::to_lowercase).collect())
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -574,7 +588,7 @@ pub(super) fn positional_summary(
     terms: &[String],
     sequence: &[String],
 ) -> PositionalSummary {
-    let tokens = ordered_tokens(value);
+    let tokens = ordered_token_slices(value);
     let mut positions = vec![Vec::new(); terms.len()];
     for (position, token) in tokens.iter().enumerate() {
         let Ok(position) = u32::try_from(position) else {
@@ -1125,7 +1139,9 @@ pub(super) fn highlighted_snippet(
 }
 
 pub(super) fn matched_highlight_terms(value: &str, groups: &[Vec<String>]) -> Vec<String> {
-    let present = ordered_tokens(value).into_iter().collect::<HashSet<_>>();
+    let present = ordered_token_slices(value)
+        .into_iter()
+        .collect::<HashSet<_>>();
     let mut selected = Vec::with_capacity(groups.len());
     for group in groups {
         let Some(original) = group.first() else {

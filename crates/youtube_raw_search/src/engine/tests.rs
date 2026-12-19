@@ -3119,3 +3119,29 @@ fn targeted_title_scores_follow_videos_whose_moments_interleave() {
     assert_eq!(matched, expected);
     assert_eq!(score_by_video.len(), 4);
 }
+
+#[test]
+fn borrowed_tokens_match_owned_tokens() {
+    for value in [
+        "plain lowercase words",
+        "Mixed CASE Words, with punctuation!",
+        "café ΣΟΦΟΣ straße İstanbul 2024 x86_64",
+        "",
+        "   ",
+        "a-b_c.d",
+        "ΟΔΟΣ οδος",
+    ] {
+        let borrowed = ordered_token_slices(value);
+        let owned = ordered_tokens(value);
+        assert_eq!(borrowed.len(), owned.len(), "{value}");
+        for (left, right) in borrowed.iter().zip(&owned) {
+            assert_eq!(left.as_ref(), right.as_str(), "{value}");
+        }
+    }
+    // Plain lowercase ASCII words are borrowed, not copied.
+    assert!(
+        ordered_token_slices("only lowercase")
+            .iter()
+            .all(|token| matches!(token, std::borrow::Cow::Borrowed(_)))
+    );
+}
