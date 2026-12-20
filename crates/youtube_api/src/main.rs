@@ -280,11 +280,8 @@ struct SearchVideoResult {
 struct SearchLogEvent {
     event: &'static str,
     backend: String,
-    query: String,
-    youtuber: Option<String>,
-    client_country: Option<String>,
-    cf_ray: Option<String>,
-    user_agent: Option<String>,
+    query_bytes: usize,
+    filtered_to_channel: bool,
     page: u32,
     per_page: u8,
     backend_page: u32,
@@ -351,6 +348,11 @@ enum ApiError {
     UnexpectedSearchShape,
     #[error("server failed: {0}")]
     Server(#[from] std::io::Error),
+}
+
+fn request_span(request: &axum::extract::Request) -> tracing::Span {
+    // The default span records the URI, including search text.
+    tracing::debug_span!("request", method = %request.method(), path = request.uri().path())
 }
 
 #[tokio::main]
@@ -466,7 +468,7 @@ async fn main() -> Result<(), ApiError> {
                 .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]),
         )
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state.clone());
 
     tracing::info!(%bind_addr, "starting ytsearch API");
@@ -537,6 +539,8 @@ async fn youtubers_handler(State(state): State<Arc<AppState>>) -> Result<Respons
     ))
 }
 
+const MAX_IMAGE_BYTES: usize = 2_000_000;
+
 async fn channel_image_handler(
     State(state): State<Arc<AppState>>,
     Path(channel_id): Path<String>,
@@ -551,7 +555,7 @@ async fn channel_image_handler(
         .await?;
     let avatar_url = resized_youtube_image_url(&avatar_url, 96);
 
-    let upstream = state
+    let mut upstream = state
         .image_http
         .get(avatar_url)
         .send()
@@ -569,18 +573,21 @@ async fn channel_image_handler(
         })
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("image/jpeg"));
-    if upstream
-        .content_length()
-        .is_some_and(|length| length > 2_000_000)
-    {
+    if upstream.content_length().is_some_and(|length| {
+        !usize::try_from(length).is_ok_and(|length| length <= MAX_IMAGE_BYTES)
+    }) {
         return Err(ApiError::ChannelImage("image is too large".to_string()));
     }
-    let bytes = upstream
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = upstream
+        .chunk()
         .await
-        .map_err(|error| ApiError::ChannelImage(format!("body failed: {error}")))?;
-    if bytes.len() > 2_000_000 {
-        return Err(ApiError::ChannelImage("image is too large".to_string()));
+        .map_err(|error| ApiError::ChannelImage(format!("body failed: {error}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+            return Err(ApiError::ChannelImage("image is too large".to_string()));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     Ok(cache_response(
@@ -765,18 +772,19 @@ async fn search_handler(
         SearchSort::CommentsDesc => search_query.sort_by("comment_count:desc"),
         SearchSort::Relevance => search_query,
     };
+    let channel = non_empty(params.youtuber.as_deref());
     tracing::info!(
-        query,
+        query_bytes = query.len(),
         per_page,
         page,
         ?sort,
         search_page = search_backend_page,
         search_page_size,
-        youtuber = params.youtuber.as_deref().unwrap_or(""),
+        filtered_to_channel = channel.is_some(),
         "search request"
     );
 
-    if let Some(youtuber) = non_empty(params.youtuber.as_deref()) {
+    if let Some(youtuber) = channel {
         search_query = search_query.youtuber_handle(normalize_handle(youtuber));
     }
     if let Some(video_id) = video_id {
@@ -849,7 +857,6 @@ async fn search_handler(
     };
     let body = serde_json::to_vec(&response).map_err(std::io::Error::from)?;
     tracing::info!(
-        query,
         found = backend_found,
         returned_videos = response.videos.len(),
         returned_hits,
@@ -863,11 +870,8 @@ async fn search_handler(
         axiom.log_search(SearchLogEvent {
             event: "search_query",
             backend: state.backend_label.clone(),
-            query: query.to_string(),
-            youtuber: params.youtuber.clone(),
-            client_country: header_string(&headers, "cf-ipcountry"),
-            cf_ray: header_string(&headers, "cf-ray"),
-            user_agent: header_string(&headers, "user-agent"),
+            query_bytes: query.len(),
+            filtered_to_channel: channel.is_some(),
             page,
             per_page,
             backend_page: search_backend_page,
@@ -911,7 +915,12 @@ async fn create_index_request(
     let handle = normalize_handle_checked(&input.handle)?;
     let note = normalize_index_request_note(input.note)?;
     validate_target_backends(input.backends.as_deref())?;
-    let request = state
+    state.rate_limiter.lock().await.allow(
+        "index-request-global".to_string(),
+        30,
+        Duration::from_secs(60),
+    )?;
+    let mut request = state
         .index_queue
         .enqueue(IndexQueueItem {
             id: new_index_request_id("raw", &handle),
@@ -923,6 +932,8 @@ async fn create_index_request(
             status: "pending".to_string(),
         })
         .await?;
+    // The public acknowledgement does not contain operator notes.
+    request.note = None;
     Ok(cache_response(
         CACHE_NO_STORE,
         (

@@ -16,7 +16,9 @@ curl -fsS http://localhost:8787/api/health        # API
 curl -fsS http://localhost:8787/api/youtubers
 ```
 
-Open `http://localhost:3000`. To configure by hand instead:
+Open `http://localhost:3000`. Compose publishes its ports on loopback only.
+For remote access, put the frontend/API behind an explicitly configured reverse
+proxy and keep the Raw administration interface private. To configure by hand:
 
 ```env
 RAW_SEARCH_API_URL=http://127.0.0.1:8108
@@ -61,7 +63,10 @@ scripts/review-index-requests.sh
 ```
 
 Keep exactly one queue worker for a JSONL queue file. Public submissions default
-to six requests per client per minute and 10,000 retained rows; tune
+to six requests per client per minute, with an API-process aggregate limit of 30
+per minute and a cap of 10,000 retained rows. Pending requests count toward the
+cap regardless of age. At capacity, the API still recognizes duplicate requests
+and returns HTTP 503 for new ones. Tune
 `YTSEARCH_INDEX_REQUEST_RATE_LIMIT_PER_MINUTE` and
 `YTSEARCH_INDEX_QUEUE_MAX_ITEMS` deliberately.
 
@@ -75,6 +80,12 @@ DAILY_UPDATE_ENABLED=1 DAILY_UPDATE_INITIAL_DELAY_SECONDS=0 \
 Raw administration requires `RAW_SEARCH_ADMIN_API_KEY`; public API processes
 should receive only `RAW_SEARCH_API_KEY`. For running the API and frontend
 outside Compose, see the README's local development section.
+
+## Search telemetry
+
+Search logs record query length, counts and timing rather than raw search text.
+Operators should review existing log retention and any internal replay jobs that
+previously depended on raw query logs.
 
 ## Cookies and transcription
 
