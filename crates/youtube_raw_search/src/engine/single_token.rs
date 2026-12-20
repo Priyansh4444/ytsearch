@@ -1,5 +1,8 @@
 use super::*;
 
+// Size of the first page evaluated for compound and typo agreement. Keep
+// recovery independent of the offset and limit requested by a client.
+const COMPOUND_VIDEO_THRESHOLD: usize = 10;
 const MAX_FUZZY_SPLIT_TERMS: usize = 8;
 // Two-character components are overwhelmingly common abbreviations/particles
 // (`react` -> `re act`, `fire` -> `fi re`) rather than omitted separators.
@@ -94,18 +97,26 @@ impl RawSearchEngine {
         matches = union_sorted(matches, prefix);
         retain_not_excluded(&mut matches, excluded_documents);
         highlight_group.extend(prefix_terms);
-        if bounded_typo_distance(term) == 0
-            || self.reaches_result_threshold(params, &matches, TYPO_RESULT_THRESHOLD)?
-        {
+        let maximum_distance = bounded_typo_distance(term);
+        if maximum_distance == 0 {
+            return self.format_matches(params, &[highlight_group], matches, &mut cache);
+        }
+        if self.reaches_result_threshold(params, &matches, TYPO_RESULT_THRESHOLD)? {
+            // Five ordinary results stop fuzzy expansion. A short global page
+            // can still admit a well-supported exact phrase like `black hole`.
+            if params.group_by.as_deref() == Some("video_id")
+                && params.filter_by.is_none()
+                && term.chars().count() >= 2 * MIN_SPLIT_TERM_CHARS
+                && !self.reaches_unfiltered_video_threshold(&matches, COMPOUND_VIDEO_THRESHOLD)?
+                && let Some((adjacent, terms)) =
+                    self.supported_compound(term, fields, excluded_documents, &mut cache)?
+            {
+                matches = union_sorted(matches, adjacent);
+                highlight_group.extend(terms);
+            }
             return self.format_matches(params, &[highlight_group], matches, &mut cache);
         }
 
-        // Missing-separator recovery is fallback behavior. Running it before
-        // the exact/prefix threshold makes ordinary words such as `react` and
-        // `fire` explode into `re + act` and `fi + re`, respectively. Besides
-        // admitting unrelated results, those common-token intersections can
-        // dominate the entire request. Sparse compact terms such as
-        // `blackhole` still reach this path and recover `black hole`.
         let mut split_work = SplitWorkBudget::new();
         let split = self.split_term_matches(term, fields, &mut split_work)?;
         let has_exact_split = !split.matches.is_empty();
@@ -139,7 +150,6 @@ impl RawSearchEngine {
                 return self.format_matches(params, &[highlight_group], matches, &mut cache);
             }
         }
-        let maximum_distance = bounded_typo_distance(term);
         for distance in 1..=maximum_distance {
             let (fuzzy, fuzzy_terms) =
                 self.fuzzy_alternatives(term, fields, distance, Some(distance), false)?;
@@ -207,6 +217,34 @@ impl RawSearchEngine {
             }
         }
         Ok(false)
+    }
+
+    fn supported_compound(
+        &self,
+        term: &str,
+        fields: QueryFields,
+        excluded_documents: &[u32],
+        cache: &mut BlockCache,
+    ) -> Result<Option<(Vec<DocMatch>, [String; 2])>> {
+        let mut split = self.split_term_matches(term, fields, &mut SplitWorkBudget::new())?;
+        let Some(terms) = split.proximity_terms else {
+            return Ok(None);
+        };
+        retain_not_excluded(&mut split.matches, excluded_documents);
+        if split.work_exceeded || split.matches.len() < COMPOUND_VIDEO_THRESHOLD {
+            return Ok(None);
+        }
+        self.apply_compact_split_proximity(
+            Some(&terms),
+            fields,
+            OrderedSplitRank::QueryEquivalent,
+            &mut split.matches,
+            cache,
+        )?;
+        split.matches.retain(|candidate| candidate.ordered_phrase());
+        Ok(self
+            .reaches_unfiltered_video_threshold(&split.matches, COMPOUND_VIDEO_THRESHOLD)?
+            .then_some((split.matches, terms)))
     }
 
     fn split_term_matches(
