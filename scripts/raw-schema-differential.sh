@@ -35,7 +35,8 @@ fi
 if ! LC_ALL=C awk -F '\t' -v mode="$mode" '
   BEGIN { OFS = sprintf("%c", 31) }
   { sub(/\r$/, "") }
-  /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
+  /^[[:space:]]*$/ { next }
+  mode == "fixture" && /^[[:space:]]*#/ { next }
   {
     if (mode == "fixture") {
       q = $2; creator = $3

@@ -32,10 +32,12 @@ for input in "$tmp/empty" "$tmp/invalid"; do
 done
 [[ ! -e "$DIFF_TEST_CALLS" ]]
 
-# A final line without LF and a blank creator must preserve the explicit page.
-printf 'hello\t\tpublished_desc\t3' >"$tmp/history"
+# Replay rows are searches even when they start with a hash. Preserve the
+# explicit page, blank creator and final line without LF.
+printf '#include\t\trelevance\t1\nhello\t\tpublished_desc\t3' >"$tmp/history"
 bash "$diff_script" "$tmp/history" index-a index-b "$tmp/history-out"
-grep -Fx 'cases=7 identical=7 different=0 non200=0' "$tmp/history-out/summary"
+grep -Fx 'cases=13 identical=13 different=0 non200=0' "$tmp/history-out/summary"
+grep -Fq 'q=#include --data-urlencode sort=relevance --data-urlencode page=1' "$DIFF_TEST_ARGS"
 grep -F 'q=hello --data-urlencode sort=published_desc --data-urlencode page=3' "$DIFF_TEST_ARGS"
 if grep -Fq 'youtuber=' "$DIFF_TEST_ARGS"; then
   echo 'Unexpected creator filter for an unscoped case' >&2
