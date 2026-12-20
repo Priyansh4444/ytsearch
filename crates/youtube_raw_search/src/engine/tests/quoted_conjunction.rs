@@ -1,7 +1,6 @@
 use super::super::conjunction::TARGETED_TEXT_CHECKPOINT_QUERIES;
 use super::*;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 struct CorpusShape {
     videos: u32,
@@ -269,220 +268,227 @@ fn check_quoted_parity(engine: &RawSearchEngine, checkpoints: bool) {
     }
 }
 
-fn docmatch_bytes(lists: &[Vec<DocMatch>]) -> usize {
-    lists.iter().fold(0_usize, |total, list| {
-        total.saturating_add(list.capacity().saturating_mul(size_of::<DocMatch>()))
-    })
-}
+// The allocation benchmark uses glibc counters and Linux /proc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod benchmark {
+    use super::*;
+    use std::time::Instant;
 
-fn rss_kb() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    status
-        .lines()
-        .find_map(|line| {
-            let rest = line.strip_prefix("VmRSS:")?;
-            rest.split_whitespace().next()?.parse().ok()
+    fn docmatch_bytes(lists: &[Vec<DocMatch>]) -> usize {
+        lists.iter().fold(0_usize, |total, list| {
+            total.saturating_add(list.capacity().saturating_mul(size_of::<DocMatch>()))
         })
-        .unwrap_or(0)
-}
-
-#[repr(C)]
-struct Mallinfo2 {
-    arena: usize,
-    ordblks: usize,
-    smblks: usize,
-    hblks: usize,
-    hblkhd: usize,
-    usmblks: usize,
-    fsmblks: usize,
-    uordblks: usize,
-    fordblks: usize,
-    keepcost: usize,
-}
-
-unsafe extern "C" {
-    fn mallinfo2() -> Mallinfo2;
-    fn malloc_trim(pad: usize) -> i32;
-}
-
-fn heap_bytes() -> usize {
-    // SAFETY: mallinfo2 reads allocator counters and does not dereference caller memory.
-    let info = unsafe { mallinfo2() };
-    info.uordblks.saturating_add(info.hblkhd)
-}
-
-fn trim_heap() {
-    // SAFETY: malloc_trim releases free allocator arenas; pad 0 keeps none.
-    unsafe {
-        malloc_trim(0);
     }
-}
 
-/// Heap and RSS retained by `value` after `make` returns. The value stays
-/// alive through the read, so a search shorter than a sample interval cannot
-/// hide its posting lists.
-fn retained<T>(make: impl FnOnce() -> T) -> (T, u64, usize) {
-    trim_heap();
-    let rss_base = rss_kb();
-    let heap_base = heap_bytes();
-    let value = make();
-    (
-        value,
-        rss_kb().saturating_sub(rss_base),
-        heap_bytes().saturating_sub(heap_base),
-    )
-}
-
-fn materialized_quoted(engine: &RawSearchEngine, params: &SearchParams) -> Value {
-    let parsed = parse_query(&params.q).expect("parse");
-    let fields = query_fields(
-        params.query_by.as_deref(),
-        params.prioritize_token_position.unwrap_or(true),
-    )
-    .expect("fields");
-    let excluded = engine
-        .excluded_documents(&parsed.excluded_terms, &parsed.excluded_phrases, fields)
-        .expect("excluded");
-    let lists = engine
-        .exact_term_matches(&parsed.terms, fields)
-        .expect("lists");
-    let matches = intersect_all_borrowed(&lists);
-    let rendered = engine
-        .complete_quoted(params, parsed, fields, &excluded, matches)
-        .expect("render");
-    // Keep the posting lists alive until rendering finishes, as the old
-    // search_quoted binding did.
-    std::hint::black_box(&lists);
-    rendered
-}
-
-#[test]
-#[ignore = "release-mode latency and allocation comparison for quoted conjunction"]
-fn quoted_posting_bench() {
-    let root = TempDir::new().expect("temp dir");
-    let shape = CorpusShape {
-        videos: 200,
-        per_video: 200,
-        design_docs: 100,
-        adjacent_design_docs: 50,
-        manual_docs: 4_000,
-        alpha_docs: 15_000,
-        beta_start: 15_000,
-        beta_docs: 15_000,
-        alpha_title_videos: 0,
-    };
-    let index = build_corpus(root.path(), &shape);
-    accelerate_generation(&index).expect("schema 9");
-    let engine = RawSearchEngine::open(&index).expect("open");
-    let queries = [
-        "\"the design manual\"",
-        "\"the design manual works\"",
-        "\"the design manual\"",
-    ];
-    let mut slop = search_params(queries[2]);
-    slop.phrase_slop = Some(2);
-    let requests = [search_params(queries[0]), search_params(queries[1]), slop];
-    for params in &requests {
-        measure_quoted_query(&engine, params);
+    fn rss_kb() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix("VmRSS:")?;
+                rest.split_whitespace().next()?.parse().ok()
+            })
+            .unwrap_or(0)
     }
-    measure_jsonl_parse(&root.path().join("chunks.jsonl"));
-}
 
-fn measure_quoted_query(engine: &RawSearchEngine, params: &SearchParams) {
-    let streamed = engine.search(params).expect("stream");
-    let materialized = materialized_quoted(engine, params);
-    assert_eq!(streamed, materialized, "bench parity {}", params.q);
-    let checksum = blake3::hash(streamed.to_string().as_bytes());
-    let parsed = parse_query(&params.q).expect("parse");
-    let fields = query_fields(Some("text,title"), true).expect("fields");
-    let (materialized_bytes, materialized_rss, materialized_heap) = {
-        let (held, rss, heap) = retained(|| {
-            let lists = engine
-                .exact_term_matches(&parsed.terms, fields)
-                .expect("lists");
-            let matches = intersect_all_borrowed(&lists);
-            (lists, matches)
-        });
-        let bytes = docmatch_bytes(&held.0);
-        std::hint::black_box(held);
-        (bytes, rss, heap)
-    };
-    let (streamed_bytes, streamed_rss, streamed_heap) = {
-        let (matches, rss, heap) = retained(|| {
-            engine
-                .exact_conjunction(&parsed.terms, fields)
-                .expect("conjunction")
-        });
-        let bytes = matches.capacity().saturating_mul(size_of::<DocMatch>());
-        std::hint::black_box(matches);
-        (bytes, rss, heap)
-    };
-    println!(
-        "query {:?} checksum {} docs {} materialized_posting_bytes {} streamed_result_bytes {}",
-        params.q,
-        checksum.to_hex(),
-        engine.inner.manifest.documents,
-        materialized_bytes,
-        streamed_bytes,
-    );
-    println!(
-        "  retained materialized rss_kb {materialized_rss} heap_bytes {materialized_heap} | streamed rss_kb {streamed_rss} heap_bytes {streamed_heap}",
-    );
-    let iterations = 8_u32;
-    let cold_materialized = Instant::now();
-    std::hint::black_box(materialized_quoted(engine, params));
-    let cold_materialized = cold_materialized.elapsed();
-    let cold_streamed = Instant::now();
-    std::hint::black_box(engine.search(params).expect("search"));
-    let cold_streamed = cold_streamed.elapsed();
-    for _ in 0..2_u32 {
+    #[repr(C)]
+    struct Mallinfo2 {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+
+    unsafe extern "C" {
+        fn mallinfo2() -> Mallinfo2;
+        fn malloc_trim(pad: usize) -> i32;
+    }
+
+    fn heap_bytes() -> usize {
+        // SAFETY: mallinfo2 reads allocator counters and does not dereference caller memory.
+        let info = unsafe { mallinfo2() };
+        info.uordblks.saturating_add(info.hblkhd)
+    }
+
+    fn trim_heap() {
+        // SAFETY: malloc_trim releases free allocator arenas; pad 0 keeps none.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+
+    /// Heap and RSS retained by `value` after `make` returns. The value stays
+    /// alive through the read, so a search shorter than a sample interval cannot
+    /// hide its posting lists.
+    fn retained<T>(make: impl FnOnce() -> T) -> (T, u64, usize) {
+        trim_heap();
+        let rss_base = rss_kb();
+        let heap_base = heap_bytes();
+        let value = make();
+        (
+            value,
+            rss_kb().saturating_sub(rss_base),
+            heap_bytes().saturating_sub(heap_base),
+        )
+    }
+
+    fn materialized_quoted(engine: &RawSearchEngine, params: &SearchParams) -> Value {
+        let parsed = parse_query(&params.q).expect("parse");
+        let fields = query_fields(
+            params.query_by.as_deref(),
+            params.prioritize_token_position.unwrap_or(true),
+        )
+        .expect("fields");
+        let excluded = engine
+            .excluded_documents(&parsed.excluded_terms, &parsed.excluded_phrases, fields)
+            .expect("excluded");
+        let lists = engine
+            .exact_term_matches(&parsed.terms, fields)
+            .expect("lists");
+        let matches = intersect_all_borrowed(&lists);
+        let rendered = engine
+            .complete_quoted(params, parsed, fields, &excluded, matches)
+            .expect("render");
+        // Keep the posting lists alive until rendering finishes, as the old
+        // search_quoted binding did.
+        std::hint::black_box(&lists);
+        rendered
+    }
+
+    #[test]
+    #[ignore = "release-mode latency and allocation comparison for quoted conjunction"]
+    fn quoted_posting_bench() {
+        let root = TempDir::new().expect("temp dir");
+        let shape = CorpusShape {
+            videos: 200,
+            per_video: 200,
+            design_docs: 100,
+            adjacent_design_docs: 50,
+            manual_docs: 4_000,
+            alpha_docs: 15_000,
+            beta_start: 15_000,
+            beta_docs: 15_000,
+            alpha_title_videos: 0,
+        };
+        let index = build_corpus(root.path(), &shape);
+        accelerate_generation(&index).expect("schema 9");
+        let engine = RawSearchEngine::open(&index).expect("open");
+        let queries = [
+            "\"the design manual\"",
+            "\"the design manual works\"",
+            "\"the design manual\"",
+        ];
+        let mut slop = search_params(queries[2]);
+        slop.phrase_slop = Some(2);
+        let requests = [search_params(queries[0]), search_params(queries[1]), slop];
+        for params in &requests {
+            measure_quoted_query(&engine, params);
+        }
+        measure_jsonl_parse(&root.path().join("chunks.jsonl"));
+    }
+
+    fn measure_quoted_query(engine: &RawSearchEngine, params: &SearchParams) {
+        let streamed = engine.search(params).expect("stream");
+        let materialized = materialized_quoted(engine, params);
+        assert_eq!(streamed, materialized, "bench parity {}", params.q);
+        let checksum = blake3::hash(streamed.to_string().as_bytes());
+        let parsed = parse_query(&params.q).expect("parse");
+        let fields = query_fields(Some("text,title"), true).expect("fields");
+        let (materialized_bytes, materialized_rss, materialized_heap) = {
+            let (held, rss, heap) = retained(|| {
+                let lists = engine
+                    .exact_term_matches(&parsed.terms, fields)
+                    .expect("lists");
+                let matches = intersect_all_borrowed(&lists);
+                (lists, matches)
+            });
+            let bytes = docmatch_bytes(&held.0);
+            std::hint::black_box(held);
+            (bytes, rss, heap)
+        };
+        let (streamed_bytes, streamed_rss, streamed_heap) = {
+            let (matches, rss, heap) = retained(|| {
+                engine
+                    .exact_conjunction(&parsed.terms, fields)
+                    .expect("conjunction")
+            });
+            let bytes = matches.capacity().saturating_mul(size_of::<DocMatch>());
+            std::hint::black_box(matches);
+            (bytes, rss, heap)
+        };
+        println!(
+            "query {:?} checksum {} docs {} materialized_posting_bytes {} streamed_result_bytes {}",
+            params.q,
+            checksum.to_hex(),
+            engine.inner.manifest.documents,
+            materialized_bytes,
+            streamed_bytes,
+        );
+        println!(
+            "  retained materialized rss_kb {materialized_rss} heap_bytes {materialized_heap} | streamed rss_kb {streamed_rss} heap_bytes {streamed_heap}",
+        );
+        let iterations = 8_u32;
+        let cold_materialized = Instant::now();
         std::hint::black_box(materialized_quoted(engine, params));
+        let cold_materialized = cold_materialized.elapsed();
+        let cold_streamed = Instant::now();
         std::hint::black_box(engine.search(params).expect("search"));
+        let cold_streamed = cold_streamed.elapsed();
+        for _ in 0..2_u32 {
+            std::hint::black_box(materialized_quoted(engine, params));
+            std::hint::black_box(engine.search(params).expect("search"));
+        }
+        let warm_materialized = Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(materialized_quoted(engine, params));
+        }
+        let warm_materialized = warm_materialized.elapsed();
+        let warm_streamed = Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(engine.search(params).expect("search"));
+        }
+        let warm_streamed = warm_streamed.elapsed();
+        println!(
+            "  cold materialized {} us streamed {} us | warm x{iterations} materialized {} us streamed {} us",
+            cold_materialized.as_micros(),
+            cold_streamed.as_micros(),
+            warm_materialized.as_micros(),
+            warm_streamed.as_micros(),
+        );
     }
-    let warm_materialized = Instant::now();
-    for _ in 0..iterations {
-        std::hint::black_box(materialized_quoted(engine, params));
-    }
-    let warm_materialized = warm_materialized.elapsed();
-    let warm_streamed = Instant::now();
-    for _ in 0..iterations {
-        std::hint::black_box(engine.search(params).expect("search"));
-    }
-    let warm_streamed = warm_streamed.elapsed();
-    println!(
-        "  cold materialized {} us streamed {} us | warm x{iterations} materialized {} us streamed {} us",
-        cold_materialized.as_micros(),
-        cold_streamed.as_micros(),
-        warm_materialized.as_micros(),
-        warm_streamed.as_micros(),
-    );
-}
 
-fn measure_jsonl_parse(chunks: &Path) {
-    let sample = std::fs::read_to_string(chunks).expect("reread chunks");
-    let lines: Vec<&str> = sample.lines().take(4_000).collect();
-    let owned_started = Instant::now();
-    for line in &lines {
-        let document: IndexDocument = serde_json::from_str(line).expect("owned");
-        std::hint::black_box(document.text.len());
+    fn measure_jsonl_parse(chunks: &Path) {
+        let sample = std::fs::read_to_string(chunks).expect("reread chunks");
+        let lines: Vec<&str> = sample.lines().take(4_000).collect();
+        let owned_started = Instant::now();
+        for line in &lines {
+            let document: IndexDocument = serde_json::from_str(line).expect("owned");
+            std::hint::black_box(document.text.len());
+        }
+        let owned = owned_started.elapsed();
+        let borrowed_started = Instant::now();
+        for line in &lines {
+            let document: BorrowedDocument<'_> = serde_json::from_str(line).expect("borrowed");
+            std::hint::black_box(document.text.len());
+        }
+        let borrowed = borrowed_started.elapsed();
+        println!(
+            "jsonl parse {} lines owned {} us borrowed {} us",
+            lines.len(),
+            owned.as_micros(),
+            borrowed.as_micros(),
+        );
     }
-    let owned = owned_started.elapsed();
-    let borrowed_started = Instant::now();
-    for line in &lines {
-        let document: BorrowedDocument<'_> = serde_json::from_str(line).expect("borrowed");
-        std::hint::black_box(document.text.len());
-    }
-    let borrowed = borrowed_started.elapsed();
-    println!(
-        "jsonl parse {} lines owned {} us borrowed {} us",
-        lines.len(),
-        owned.as_micros(),
-        borrowed.as_micros(),
-    );
-}
 
-#[derive(Deserialize)]
-struct BorrowedDocument<'a> {
-    #[serde(borrow)]
-    text: std::borrow::Cow<'a, str>,
+    #[derive(Deserialize)]
+    struct BorrowedDocument<'a> {
+        #[serde(borrow)]
+        text: std::borrow::Cow<'a, str>,
+    }
 }

@@ -7,7 +7,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub fn set_bigram_document_minimum(minimum: u32) {
+pub(super) fn set_bigram_document_minimum(minimum: u32) {
     BIGRAM_DOCUMENT_MINIMUM.set(minimum);
 }
 
