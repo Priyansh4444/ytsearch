@@ -6,6 +6,7 @@ mod common_words;
 mod format_invariants;
 mod partitioned_scan;
 mod posting_skips;
+mod quoted_conjunction;
 mod repeated_tokens;
 mod workload_bench;
 
@@ -2286,11 +2287,7 @@ fn batched_document_validation_matches_materialized_typo_alternatives() {
         .expect("batched fuzzy conjunction");
     let mut materialized = Vec::with_capacity(terms.len());
     for (index, term) in terms.iter().enumerate() {
-        let exact_mask = 1 << (3 - index.min(3));
-        let exact_fields = QueryFields {
-            exact_mask,
-            ..fields
-        };
+        let exact_fields = fields_for_term(fields, index);
         let exact = engine.matches_for_term(term, exact_fields).expect("exact");
         let (fuzzy, _) = engine
             .fuzzy_alternatives(term, fields, 1, Some(1), false)

@@ -1,6 +1,13 @@
 use super::*;
 
 const ALWAYS_DOCUMENT_VALIDATE_TARGETS: usize = 128;
+/// Postings in one schema-9 accelerator block. Seeking decodes at most one
+/// block per target, so denser targets stay on the sequential scan.
+const CHECKPOINT_SEEK_INTERVAL: u32 = 128;
+
+#[cfg(test)]
+pub(super) static TARGETED_TEXT_CHECKPOINT_QUERIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 // Above the established direct boundary, decompress/tokenize a bounded target
 // set only when it replaces a substantially larger posting scan. This protects
 // sparse conjunctions while avoiding multi-million-entry scans for common
@@ -160,7 +167,7 @@ impl RawSearchEngine {
         let last_index = terms.len().saturating_sub(1);
 
         for (index, term) in terms.iter().enumerate() {
-            let exact_mask = 1 << (3 - index.min(3));
+            let exact_mask = term_exact_mask(index);
             let mut alternatives = Vec::with_capacity(if index == last_index { 5 } else { 1 });
             if let Some(entry) = self.inner.lexicon.lookup(term)? {
                 alternatives.push(TermAlternative {
@@ -653,7 +660,7 @@ impl RawSearchEngine {
             .saturating_add(title_documents.unwrap_or(0))
     }
 
-    fn matches_for_entry_targets(
+    pub(super) fn matches_for_entry_targets(
         &self,
         entry: TermEntry,
         fields: QueryFields,
@@ -688,6 +695,236 @@ impl RawSearchEngine {
             .collect())
     }
 
+    /// Exact conjunction that keeps the same per-document scores as
+    /// materializing every posting list. The smallest list is decoded in
+    /// full; later terms are probed only at the surviving documents, and
+    /// scores are added in the same order as `intersect_all_borrowed`.
+    pub(super) fn exact_conjunction(
+        &self,
+        terms: &[String],
+        fields: QueryFields,
+    ) -> Result<Vec<DocMatch>> {
+        let Some(first) = terms.first() else {
+            return Ok(Vec::new());
+        };
+        if terms.len() == 1 {
+            return self.matches_for_term(first, fields_for_term(fields, 0));
+        }
+        let mut entries = Vec::with_capacity(terms.len());
+        for term in terms {
+            let Some(entry) = self.inner.lexicon.lookup(term)? else {
+                return Ok(Vec::new());
+            };
+            entries.push(entry);
+        }
+        let Some(smallest) = self.proven_smallest_term(&entries, fields)? else {
+            return Ok(intersect_all_borrowed(
+                &self.exact_term_matches(terms, fields)?,
+            ));
+        };
+        let Some(smallest_term) = terms.get(smallest) else {
+            return Err(Error::Corrupt(
+                "conjunction term bounds are out of range".to_string(),
+            ));
+        };
+        let mut matches =
+            self.matches_for_term(smallest_term, fields_for_term(fields, smallest))?;
+        for (index, _) in terms.iter().enumerate() {
+            if index == smallest || matches.is_empty() {
+                continue;
+            }
+            let Some(entry) = entries.get(index).copied() else {
+                return Err(Error::Corrupt(
+                    "conjunction term bounds are out of range".to_string(),
+                ));
+            };
+            let hits =
+                self.matches_for_entry_targets(entry, fields_for_term(fields, index), &matches)?;
+            matches = intersect_sorted(matches, hits);
+        }
+        Ok(matches)
+    }
+
+    #[cfg(test)]
+    pub(super) fn proven_conjunction_term(
+        &self,
+        terms: &[String],
+        fields: QueryFields,
+    ) -> Result<Option<usize>> {
+        let mut entries = Vec::with_capacity(terms.len());
+        for term in terms {
+            let Some(entry) = self.inner.lexicon.lookup(term)? else {
+                return Ok(None);
+            };
+            entries.push(entry);
+        }
+        self.proven_smallest_term(&entries, fields)
+    }
+
+    /// Index of the term whose match-list length is the minimum, when the
+    /// bounds prove it. `None` means the caller must materialize every list.
+    fn proven_smallest_term(
+        &self,
+        entries: &[TermEntry],
+        fields: QueryFields,
+    ) -> Result<Option<usize>> {
+        if !fields.text {
+            let mut bounds = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let count = self.title_document_count(*entry)?;
+                bounds.push(MatchBounds {
+                    lower: count,
+                    upper: count,
+                });
+            }
+            return Ok(proven_smallest(&bounds));
+        }
+        let Some(candidate) = rarest_text_term(entries) else {
+            return Ok(None);
+        };
+        let Some(entry) = entries.get(candidate).copied() else {
+            return Ok(None);
+        };
+        let upper = self.term_match_upper(entry, fields)?;
+        let proven_by_text = entries.iter().enumerate().all(|(index, other)| {
+            if index == candidate {
+                return true;
+            }
+            let text = u64::from(other.text_frequency);
+            if index < candidate {
+                upper < text
+            } else {
+                upper <= text
+            }
+        });
+        if proven_by_text {
+            return Ok(Some(candidate));
+        }
+        let mut bounds = Vec::with_capacity(entries.len());
+        for entry in entries {
+            bounds.push(self.term_match_bounds(*entry, fields)?);
+        }
+        Ok(proven_smallest(&bounds))
+    }
+
+    fn term_match_upper(&self, entry: TermEntry, fields: QueryFields) -> Result<u64> {
+        Ok(self.term_match_bounds(entry, fields)?.upper)
+    }
+
+    fn term_match_bounds(&self, entry: TermEntry, fields: QueryFields) -> Result<MatchBounds> {
+        let text = if fields.text {
+            u64::from(entry.text_frequency)
+        } else {
+            0
+        };
+        let title = if fields.title {
+            self.title_document_count(entry)?
+        } else {
+            0
+        };
+        Ok(MatchBounds {
+            lower: text.max(title),
+            upper: text
+                .saturating_add(title)
+                .min(u64::from(self.inner.manifest.documents)),
+        })
+    }
+
+    /// Scores `targets` from resident posting checkpoints. Returns false when
+    /// a forward scan is cheaper or checkpoints are not already loaded, so a
+    /// cold list is never walked twice.
+    fn score_targeted_text_from_checkpoints(
+        &self,
+        entry: TermEntry,
+        fields: QueryFields,
+        targets: &[DocMatch],
+        idf: f32,
+        contributions: &mut [TargetContribution],
+    ) -> Result<bool> {
+        let Some(skips) = self.resident_text_checkpoints(entry, targets.len())? else {
+            return Ok(false);
+        };
+        let alternative = TermAlternative {
+            term: String::new(),
+            entry,
+            fields,
+            score_multiplier: 1.0,
+        };
+        let mut cursor = TextAlternativeCursor::new(self, &alternative)?;
+        cursor.idf = idf;
+        cursor.skips = Some(skips);
+        #[cfg(test)]
+        TARGETED_TEXT_CHECKPOINT_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for (index, target) in targets.iter().enumerate() {
+            let document = target.document();
+            cursor.seek(document)?;
+            let Some((found, _, _)) = cursor.current else {
+                break;
+            };
+            if found != document {
+                continue;
+            }
+            let Some(contribution) = contributions.get_mut(index) else {
+                return Err(Error::Corrupt(
+                    "targeted text contribution is missing".to_string(),
+                ));
+            };
+            let record = self.inner.metadata.document(document)?;
+            let Some(text_match) = cursor.contribution(self.document_length_norm(record.tokens))
+            else {
+                continue;
+            };
+            contribution.score = text_match.score;
+            contribution.exact_mask = text_match.exact_mask();
+            contribution.matched = true;
+            contribution.matches_text = true;
+        }
+        Ok(true)
+    }
+
+    /// Checkpoints that can be used without scanning the posting list.
+    fn resident_text_checkpoints(
+        &self,
+        entry: TermEntry,
+        target_count: usize,
+    ) -> Result<Option<Arc<[skips::SkipEntry]>>> {
+        if entry.text_frequency < skips::SKIP_MIN_POSTINGS {
+            return Ok(None);
+        }
+        let targets = u32::try_from(target_count).unwrap_or(u32::MAX);
+        // Schema-9 blocks hold 128 postings. Seeking costs more than one
+        // sequential pass once the targets are denser than that.
+        if targets.saturating_mul(CHECKPOINT_SEEK_INTERVAL) >= entry.text_frequency {
+            return Ok(None);
+        }
+        let resident = self
+            .inner
+            .accelerators
+            .as_ref()
+            .is_some_and(|accelerators| accelerators.contains(entry.term))
+            || self.inner.skips.is_loaded(entry.term, IndexedField::Text);
+        if !resident {
+            return Ok(None);
+        }
+        let postings = self.postings_range(entry.text_offset, entry.text_length)?;
+        let first_positions = self.inner.positions.range(entry.term, IndexedField::Text)?;
+        let remaining = self
+            .inner
+            .full_positions
+            .range(entry.term, IndexedField::Text)?;
+        Ok(self.inner.skips.get_or_build(
+            entry.term,
+            IndexedField::Text,
+            skips::PositionedStreams {
+                postings,
+                first_positions,
+                remaining_positions: remaining,
+                expected: entry.text_frequency,
+            },
+            self.inner.accelerators.as_ref(),
+        ))
+    }
+
     fn decode_targeted_text(
         &self,
         entry: TermEntry,
@@ -696,6 +933,9 @@ impl RawSearchEngine {
         idf: f32,
         contributions: &mut [TargetContribution],
     ) -> Result<()> {
+        if self.score_targeted_text_from_checkpoints(entry, fields, targets, idf, contributions)? {
+            return Ok(());
+        }
         let bytes = self.postings_range(entry.text_offset, entry.text_length)?;
         let position_bytes = fields
             .prioritize_position
@@ -1260,6 +1500,44 @@ fn take_conjunction(
     Ok(combined)
 }
 
+struct MatchBounds {
+    lower: u64,
+    upper: u64,
+}
+
+/// First index whose upper bound cannot exceed any other list's lower bound.
+/// Ties keep the earlier index, matching `min_by_key` on the real lengths.
+fn proven_smallest(bounds: &[MatchBounds]) -> Option<usize> {
+    for (index, candidate) in bounds.iter().enumerate() {
+        let proven = bounds.iter().enumerate().all(|(other, bound)| {
+            if other == index {
+                return true;
+            }
+            if other < index {
+                candidate.upper < bound.lower
+            } else {
+                candidate.upper <= bound.lower
+            }
+        });
+        if proven {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn rarest_text_term(entries: &[TermEntry]) -> Option<usize> {
+    let mut best = entries.first().map(|entry| entry.text_frequency)?;
+    let mut best_index = 0_usize;
+    for (index, entry) in entries.iter().enumerate().skip(1) {
+        if entry.text_frequency < best {
+            best = entry.text_frequency;
+            best_index = index;
+        }
+    }
+    Some(best_index)
+}
+
 fn prefer_document_validation(targets: usize, remaining: &[TermPlan]) -> bool {
     if targets == 0 || remaining.is_empty() {
         return false;
@@ -1373,6 +1651,25 @@ mod strategy_tests {
             MAX_ADAPTIVE_DOCUMENT_VALIDATE_TARGETS + 1,
             &[plan(u64::MAX)]
         ));
+    }
+
+    #[test]
+    fn proven_smallest_matches_min_by_key_and_refuses_overlap() {
+        let exact = |length| MatchBounds {
+            lower: length,
+            upper: length,
+        };
+        assert_eq!(proven_smallest(&[exact(0), exact(5)]), Some(0));
+        assert_eq!(proven_smallest(&[exact(10), exact(4)]), Some(1));
+        assert_eq!(proven_smallest(&[exact(4), exact(4), exact(9)]), Some(0));
+        assert_eq!(
+            proven_smallest(&[
+                MatchBounds { lower: 5, upper: 9 },
+                MatchBounds { lower: 6, upper: 8 },
+            ]),
+            None
+        );
+        assert_eq!(proven_smallest(&[exact(12), exact(3), exact(9)]), Some(1));
     }
 
     #[test]

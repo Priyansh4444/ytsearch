@@ -963,6 +963,23 @@ pub(super) fn query_fields(
     })
 }
 
+/// Exact-match bit for term `index`, matching `1 << (3 - index.min(3))`.
+pub(super) const fn term_exact_mask(index: usize) -> u8 {
+    match index {
+        0 => 0b0000_1000,
+        1 => 0b0000_0100,
+        2 => 0b0000_0010,
+        _ => 0b0000_0001,
+    }
+}
+
+pub(super) const fn fields_for_term(fields: QueryFields, index: usize) -> QueryFields {
+    QueryFields {
+        exact_mask: term_exact_mask(index),
+        ..fields
+    }
+}
+
 pub(super) fn inverse_document_frequency(documents: u32, frequency: u32) -> f32 {
     let documents = documents as f32;
     let frequency = frequency as f32;
