@@ -1286,6 +1286,11 @@ fn match_provenance_preserves_the_full_u32_document_space() {
     assert_eq!(union[0].exact_mask(), 0b1000);
     assert!(union[0].all_retained_exact());
 
+    // A chunk can contain both a compact token and its adjacent phrase.
+    let mut phrase = transcript;
+    phrase.set_ordered_phrase(true);
+    assert!(union_sorted(vec![transcript], vec![phrase])[0].ordered_phrase());
+
     let mut later_exact = transcript;
     later_exact.set_exact_mask(0b0100);
     let two_exact = intersect_sorted(vec![transcript], vec![later_exact]);
