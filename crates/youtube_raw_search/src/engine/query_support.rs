@@ -338,6 +338,7 @@ pub(super) fn union_sorted(left: Vec<DocMatch>, right: Vec<DocMatch>) -> Vec<Doc
                 left.matches_text() || right.matches_text(),
             );
             combined.set_exact_mask(left.exact_mask() | right.exact_mask());
+            combined.set_ordered_phrase(left.ordered_phrase() || right.ordered_phrase());
             combined
                 .set_all_retained_exact(left.all_retained_exact() || right.all_retained_exact());
             combined
