@@ -6,7 +6,9 @@ mod common_words;
 mod format_invariants;
 mod partitioned_scan;
 mod posting_skips;
+mod quoted_conjunction;
 mod repeated_tokens;
+mod workload_bench;
 
 const _: () = assert!(std::mem::size_of::<IndexedField>() == 1);
 const _: () = assert!(IndexedField::Text as u8 == 0);
@@ -586,6 +588,153 @@ fn query_parser_preserves_phrase_order_and_duplicate_tokens() {
     for invalid in ["alpha - beta", "alpha -", "--alpha", r#"alpha - "beta""#] {
         assert!(parse_query(invalid).is_err(), "accepted {invalid:?}");
     }
+}
+
+struct ResetBigramMinimum;
+
+impl Drop for ResetBigramMinimum {
+    fn drop(&mut self) {
+        builder::set_bigram_document_minimum(MIN_BIGRAM_TERM_DOCUMENTS);
+    }
+}
+
+fn write_phrase_bigram_chunk(chunks: &mut File, video_id: &str, title: &str, text: &str) {
+    writeln!(
+        chunks,
+        "{}",
+        json!({
+            "video_id": video_id,
+            "title": title,
+            "text": text,
+            "youtuber_handle": "@one",
+            "t_start_ms": 0,
+        })
+    )
+    .expect("chunk");
+}
+
+fn write_phrase_bigram_corpus(chunks: &mut File) {
+    for index in 0..40 {
+        write_phrase_bigram_chunk(
+            chunks,
+            &format!("adjacent-{index}"),
+            "Lecture",
+            "alpha beta kept in the transcript",
+        );
+        write_phrase_bigram_chunk(
+            chunks,
+            &format!("gapped-{index}"),
+            "Lecture",
+            "alpha xx beta kept apart",
+        );
+    }
+    for index in 0..8 {
+        write_phrase_bigram_chunk(
+            chunks,
+            &format!("reversed-{index}"),
+            "Lecture",
+            "beta alpha only",
+        );
+    }
+    write_phrase_bigram_chunk(chunks, "repeated", "Lecture", "alpha alpha beta");
+    write_phrase_bigram_chunk(
+        chunks,
+        "title-only",
+        "Alpha Beta",
+        "astronomy notes without the pair",
+    );
+    write_phrase_bigram_chunk(chunks, "rare", "Once", "zebra quilt appears a single time");
+}
+
+fn assert_phrase_paths_match(
+    engine: &RawSearchEngine,
+    query: &str,
+    slop: Option<u8>,
+    query_by: &str,
+) {
+    let mut params = grouped_query(query);
+    params.phrase_slop = slop;
+    params.limit = Some(200);
+    params.query_by = Some(query_by.to_string());
+    set_phrase_bigram_fast_path(false);
+    let positions = engine.search(&params).expect("position phrase");
+    set_phrase_bigram_fast_path(true);
+    let bigrams = engine.search(&params).expect("bigram phrase");
+    assert_eq!(
+        bigrams, positions,
+        "query {query} slop {slop:?} fields {query_by}"
+    );
+    assert!(
+        positions["found"].as_u64().unwrap_or(0) > 0,
+        "query {query} slop {slop:?} matched nothing"
+    );
+}
+
+fn phrase_group_ids(
+    engine: &RawSearchEngine,
+    query: &str,
+    query_by: &str,
+    slop: Option<u8>,
+) -> Vec<String> {
+    let mut params = grouped_query(query);
+    params.query_by = Some(query_by.to_string());
+    params.phrase_slop = slop;
+    params.limit = Some(200);
+    engine.search(&params).expect("phrase search")["grouped_hits"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .filter_map(|group| group["group_key"][0].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn covered_quoted_bigrams_match_the_position_scan() {
+    let root = TempDir::new().expect("temp dir");
+    let chunks_path = root.path().join("chunks.jsonl");
+    let channels_path = root.path().join("channels.jsonl");
+    let index_path = root.path().join("index");
+    let mut chunks = File::create(&chunks_path).expect("chunks");
+    write_phrase_bigram_corpus(&mut chunks);
+    File::create(&channels_path).expect("channels");
+    builder::set_bigram_document_minimum(20);
+    let _reset = ResetBigramMinimum;
+    build_index(&chunks_path, &channels_path, &index_path).expect("build");
+    let bigram_bytes = std::fs::metadata(index_path.join("bigrams.text.bin"))
+        .expect("text bigrams")
+        .len();
+    assert!(
+        bigram_bytes > 48,
+        "covered terms should produce bigram postings, file was {bigram_bytes} bytes"
+    );
+    let engine = RawSearchEngine::open(&index_path).expect("open");
+
+    for (query, slop) in [
+        (r#""alpha beta""#, None),
+        (r#""alpha beta""#, Some(1_u8)),
+        (r#""alpha alpha""#, None),
+        (r#""beta alpha""#, None),
+        (r#""alpha beta kept""#, None),
+        (r#""zebra quilt""#, None),
+        (r#"alpha -"xx beta""#, None),
+    ] {
+        assert_phrase_paths_match(&engine, query, slop, "text,title");
+    }
+    assert_phrase_paths_match(&engine, r#""alpha beta""#, None, "title");
+
+    let adjacent = phrase_group_ids(&engine, r#""alpha beta""#, "text", None);
+    assert!(adjacent.iter().any(|id| id.starts_with("adjacent-")));
+    assert!(adjacent.iter().all(|id| !id.starts_with("gapped-")));
+    let sloppy = phrase_group_ids(&engine, r#""alpha beta""#, "text", Some(1));
+    assert!(sloppy.iter().any(|id| id.starts_with("gapped-")));
+    assert_eq!(
+        phrase_group_ids(&engine, r#""alpha beta""#, "title", None),
+        ["title-only"]
+    );
+    assert_eq!(
+        phrase_group_ids(&engine, r#""alpha alpha""#, "text", None),
+        ["repeated"]
+    );
 }
 
 #[test]
@@ -2138,11 +2287,7 @@ fn batched_document_validation_matches_materialized_typo_alternatives() {
         .expect("batched fuzzy conjunction");
     let mut materialized = Vec::with_capacity(terms.len());
     for (index, term) in terms.iter().enumerate() {
-        let exact_mask = 1 << (3 - index.min(3));
-        let exact_fields = QueryFields {
-            exact_mask,
-            ..fields
-        };
+        let exact_fields = fields_for_term(fields, index);
         let exact = engine.matches_for_term(term, exact_fields).expect("exact");
         let (fuzzy, _) = engine
             .fuzzy_alternatives(term, fields, 1, Some(1), false)
@@ -3118,4 +3263,30 @@ fn targeted_title_scores_follow_videos_whose_moments_interleave() {
         .collect::<Vec<_>>();
     assert_eq!(matched, expected);
     assert_eq!(score_by_video.len(), 4);
+}
+
+#[test]
+fn borrowed_tokens_match_owned_tokens() {
+    for value in [
+        "plain lowercase words",
+        "Mixed CASE Words, with punctuation!",
+        "café ΣΟΦΟΣ straße İstanbul 2024 x86_64",
+        "",
+        "   ",
+        "a-b_c.d",
+        "ΟΔΟΣ οδος",
+    ] {
+        let borrowed = ordered_token_slices(value);
+        let owned = ordered_tokens(value);
+        assert_eq!(borrowed.len(), owned.len(), "{value}");
+        for (left, right) in borrowed.iter().zip(&owned) {
+            assert_eq!(left.as_ref(), right.as_str(), "{value}");
+        }
+    }
+    // Plain lowercase ASCII words are borrowed, not copied.
+    assert!(
+        ordered_token_slices("only lowercase")
+            .iter()
+            .all(|token| matches!(token, std::borrow::Cow::Borrowed(_)))
+    );
 }
