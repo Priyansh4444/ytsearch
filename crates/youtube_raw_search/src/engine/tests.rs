@@ -3,6 +3,7 @@ use super::*;
 
 mod accelerators;
 mod common_words;
+mod compact_recovery;
 mod format_invariants;
 mod partitioned_scan;
 mod posting_skips;
