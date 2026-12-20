@@ -11,7 +11,7 @@
     "raw_reader": {
       "app": "ytsearch-raw-production",
       "machine_id": "d89303da029328",
-      "volume_id": "vol_v3g580llxq66yyw4",
+      "volume_id": "vol_4m3q818knk507ndv",
       "mount_path": "/data/mutable"
     },
     "raw_reader_canary": {

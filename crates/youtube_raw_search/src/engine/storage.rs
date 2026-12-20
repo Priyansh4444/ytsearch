@@ -559,15 +559,10 @@ impl RawSearchEngine {
     }
 }
 
-/// Longest an activation waits for warm-up. It must leave headroom under the
-/// publisher's activation request timeout for opening and swapping the
-/// generation, which take about 5 s on production and grow with the corpus.
-const ACTIVATION_WARM_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
-const _: () = assert!(
-    ACTIVATION_WARM_BUDGET.as_secs() * 2
-        <= youtube_index_store::ACTIVATION_REQUEST_TIMEOUT.as_secs(),
-    "activation warm-up must finish well inside the activation request timeout"
-);
+/// Reserve half the publisher's request timeout for opening the generation,
+/// reaping any in-flight warm-up work and completing the swap.
+const ACTIVATION_WARM_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(youtube_index_store::ACTIVATION_REQUEST_TIMEOUT.as_secs() / 2);
 
 /// An engine whose scan partitions and recent request working set were warmed
 /// before it serves (or all core mappings when no query history exists). `ReloadableEngine::replace` accepts only
