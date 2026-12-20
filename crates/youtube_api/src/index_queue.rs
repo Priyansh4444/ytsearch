@@ -320,23 +320,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_pending_items_free_capacity_without_removing_approved_work() {
-        let queue = test_queue("expiry", 2);
-        let mut expired = test_request("old", "@old");
-        expired.requested_at = epoch_seconds().saturating_sub(8 * 24 * 60 * 60);
-        let mut queued = expired.clone();
-        queued.id = "approved".to_string();
-        queued.status = "queued".to_string();
-        queue.write(&[expired, queued]).await.expect("seed queue");
-
+    async fn old_pending_requests_survive_unrelated_writes_until_reviewed() {
+        let queue = test_queue("retention", 2);
+        let old = IndexQueueItem {
+            requested_at: 1,
+            note: Some("Please include the archive".to_string()),
+            ..test_request("old", "@old")
+        };
+        queue.enqueue(old.clone()).await.expect("seed old request");
         queue
             .enqueue(test_request("new", "@new"))
             .await
-            .expect("reuse slot");
+            .expect("enqueue unrelated request");
+
         let items = queue.list(usize::MAX).await.expect("list queue");
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].id, "approved");
+        assert_eq!(items[0].id, old.id);
+        assert_eq!(items[0].note, old.note);
+        assert_eq!(items[0].requested_at, old.requested_at);
+        assert_eq!(items[0].status, "pending");
         assert_eq!(items[1].id, "new");
+
+        let duplicate = queue
+            .enqueue(test_request("duplicate", "@old"))
+            .await
+            .expect("deduplicate old request at capacity");
+        assert_eq!(duplicate.id, old.id);
+        assert_eq!(duplicate.note, old.note);
+        assert!(matches!(
+            queue.enqueue(test_request("extra", "@extra")).await,
+            Err(ApiError::QueueFull)
+        ));
+
+        let approved = queue
+            .set_status_from(&old.id, "queued", &["pending"])
+            .await
+            .expect("approve original request");
+        assert_eq!(approved.id, old.id);
+        assert_eq!(approved.note, old.note);
+        assert_eq!(approved.status, "queued");
 
         let _ = tokio::fs::remove_file(queue.path).await;
     }
