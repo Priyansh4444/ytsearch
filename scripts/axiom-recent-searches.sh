@@ -1,4 +1,6 @@
 #!/usr/bin/env sh
+# Historical raw-query events only; new search telemetry may omit query text.
+# For schema comparisons use: scripts/raw-schema-differential.sh --fixture ...
 set -eu
 
 # Show recent search text and aggregate usage without exposing client metadata.

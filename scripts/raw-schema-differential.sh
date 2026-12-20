@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# usage: raw-schema-differential.sh <replay.tsv> <index-a> <index-b> <out-dir>
+# usage: raw-schema-differential.sh <--fixture|replay.tsv> <index-a> <index-b> <out-dir>
 #
-# Serves two raw generations behind two real API processes and compares the
-# complete API response for every replay row (from axiom-export-search-replay.sh)
-# plus relevance, newest, and views sorts on pages 1-2 for each unique query and
-# creator. Timing fields are the only ones allowed to differ. Exits non-zero on
-# any difference or non-200 response.
-#
+# --fixture uses the checked-in benchmark workload, without accessing Axiom.
+# A historical TSV may still supply query, creator, sort and page as its first
+# four columns. Both modes check relevance, newest and views on pages 1-2 for
+# each query/creator pair. Historical input also retains its explicit cases.
+# Timing fields are the only ones allowed to differ. Exits non-zero on any
+# difference, non-200 response or empty workload.
 # Binaries default to target/release; override with RAW_SEARCH_BIN and API_BIN.
 # The readers use a local-only key and bind to loopback.
 set -euo pipefail
 
-replay=${1:?usage: raw-schema-differential.sh <replay.tsv> <index-a> <index-b> <out-dir>}
+input=${1:?usage: raw-schema-differential.sh <--fixture|replay.tsv> <index-a> <index-b> <out-dir>}
 index_a=${2:?missing index-a}
 index_b=${3:?missing index-b}
 out=${4:?missing out-dir}
@@ -20,6 +20,49 @@ reader_bin=${RAW_SEARCH_BIN:-$root/target/release/youtube-raw-search}
 api_bin=${API_BIN:-$root/target/release/youtube-api}
 key=local-schema-differential
 mkdir -p "$out"
+
+# Generate and validate cases before touching any systemd units. The unit
+# separator preserves empty creator fields when Bash reads the cases below.
+mode=replay
+if [[ "$input" == --fixture ]]; then
+  mode=fixture
+  input="$root/scripts/benchmark-search-cases.tsv"
+fi
+if [[ "$input" -ef "$out/cases" ]]; then
+  echo "Workload input must differ from the generated cases file" >&2
+  exit 1
+fi
+if ! LC_ALL=C awk -F '\t' -v mode="$mode" '
+  BEGIN { OFS = sprintf("%c", 31) }
+  { sub(/\r$/, "") }
+  /^[[:space:]]*$/ { next }
+  mode == "fixture" && /^[[:space:]]*#/ { next }
+  {
+    if (mode == "fixture") {
+      q = $2; creator = $3
+      if (NF < 2 || NF > 3 || $1 == "") bad = 1
+    } else {
+      q = $1; creator = $2
+      if (NF < 4 || $3 == "" || $4 !~ /^[1-9][0-9]*$/) bad = 1
+    }
+    if (bad || q !~ /[^[:space:]]/ || index($0, OFS)) {
+      printf "Invalid %s workload at line %d\n", mode, NR > "/dev/stderr"
+      exit 1
+    }
+    if (mode == "replay") print q, creator, $3, $4
+    for (page = 1; page <= 2; page++) {
+      print q, creator, "relevance", page
+      print q, creator, "published_desc", page
+      print q, creator, "views_desc", page
+    }
+  }
+' <"$input" | LC_ALL=C sort -u >"$out/cases"; then
+  exit 1
+fi
+if [[ ! -s "$out/cases" ]]; then
+  echo "No search cases in $input" >&2
+  exit 1
+fi
 
 units=(rawdiffreadera rawdiffreaderb rawdiffapia rawdiffapib)
 stop_units() {
@@ -45,21 +88,6 @@ start_pair() { # reader-unit reader-bind index api-unit api-addr
 }
 start_pair rawdiffreadera '[::1]:18118' "$index_a" rawdiffapia 127.0.0.1:18210
 start_pair rawdiffreaderb '[::1]:18119' "$index_b" rawdiffapib 127.0.0.1:18211
-
-# Unit separators keep empty creator fields; tab IFS would collapse them.
-{
-  tr '\t' '\037' <"$replay" | while IFS=$'\x1f' read -r q creator sort page _; do
-    printf '%s\037%s\037%s\037%s\n' "$q" "$creator" "$sort" "$page"
-  done
-  tr '\t' '\037' <"$replay" | cut -d $'\x1f' -f1,2 | sort -u |
-    while IFS=$'\x1f' read -r q creator; do
-      for sort in relevance published_desc views_desc; do
-        for page in 1 2; do
-          printf '%s\037%s\037%s\037%s\n' "$q" "$creator" "$sort" "$page"
-        done
-      done
-    done
-} | sort -u >"$out/cases"
 
 normalize='del(.. | .time_to_first_result_ms?, .search_time_ms?)'
 cases=0 identical=0 different=0 failed=0
