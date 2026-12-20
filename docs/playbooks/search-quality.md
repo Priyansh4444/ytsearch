@@ -6,6 +6,24 @@ Best-match ranking, not mandatory all-term matching. Low-signal queries use
 newest-for-filter ordering. Stopwords must not dominate snippets. Results group
 multiple timestamp hits into video cards; `SearchSort` lives in `youtube_api`.
 
+## Diagnosing compact-query release failures
+
+If `scripts/check-raw-search-engine.sh` fails on typo overlap, compare
+`blackhole`, `"blackhole"`, `black hole` and `blackhloe` on the same generation.
+The check requires eight shared videos in the first ten and the compact
+query's lead video in each typo's first three.
+
+On production generation 24234, both compact and quoted searches returned
+five videos. The spaced query returned 386 and the typo returned 334. Five
+ordinary results stopped both typo correction and compound recovery. An older
+schema-9 fixture returned 317 for the compact query and missed this boundary.
+
+Five ordinary results still stop fuzzy expansion. With five to nine videos,
+an unfiltered search grouped by video can also match an unambiguous split
+when at least ten distinct videos contain the two words in order and adjacent.
+Both parts must have at least three characters. The posting and proximity
+limits still apply. Quoted searches stay literal.
+
 ## Dropping words when a search finds too little
 
 Raw matches a query as a conjunction of its words. When that finds fewer than
