@@ -22,7 +22,7 @@ MOCK
 chmod +x "$tmp/bin/"*
 
 diff_script="$script_dir/raw-schema-differential.sh"
-printf '# no cases\n\n' >"$tmp/empty"
+printf ' \n\n' >"$tmp/empty"
 printf 'query\t\tbroken\n' >"$tmp/invalid"
 for input in "$tmp/empty" "$tmp/invalid"; do
   if bash "$diff_script" "$input" index-a index-b "$tmp/out"; then
