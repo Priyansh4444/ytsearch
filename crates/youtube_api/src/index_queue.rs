@@ -40,6 +40,29 @@ pub(crate) struct IndexActivity {
     pub(crate) target_backend: String,
 }
 
+/// Select actionable rows before applying the response limit.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IndexQueueView {
+    #[default]
+    All,
+    Pending,
+    RawWork,
+}
+
+impl IndexQueueView {
+    fn includes(self, request: &IndexQueueItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pending => request.status == "pending",
+            Self::RawWork => {
+                matches!(request.status.as_str(), "queued" | "running")
+                    && request.target_backend.as_deref() == Some("raw")
+            }
+        }
+    }
+}
+
 impl IndexQueue {
     pub(crate) fn new(path: PathBuf, token: Option<String>, max_items: usize) -> Self {
         Self {
@@ -109,6 +132,14 @@ impl IndexQueue {
     }
 
     pub(crate) async fn list(&self, limit: usize) -> Result<Vec<IndexQueueItem>, ApiError> {
+        self.list_view(IndexQueueView::All, limit).await
+    }
+
+    pub(crate) async fn list_view(
+        &self,
+        view: IndexQueueView,
+        limit: usize,
+    ) -> Result<Vec<IndexQueueItem>, ApiError> {
         let body = match tokio::fs::read_to_string(&self.path).await {
             Ok(body) => body,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -117,6 +148,7 @@ impl IndexQueue {
         Ok(body
             .lines()
             .filter_map(|line| serde_json::from_str::<IndexQueueItem>(line).ok())
+            .filter(|request| view.includes(request))
             .take(limit)
             .collect())
     }
@@ -309,6 +341,57 @@ mod tests {
         ));
         assert_eq!(queue.list(usize::MAX).await.expect("list queue").len(), 1);
 
+        let _ = tokio::fs::remove_file(queue.path).await;
+    }
+
+    #[tokio::test]
+    async fn actionable_views_filter_before_the_response_limit() {
+        let queue = test_queue("views", 2_000);
+        let mut requests: Vec<_> = (0..1_000)
+            .map(|index| IndexQueueItem {
+                status: "rejected".to_string(),
+                ..test_request(&format!("old-{index}"), "@old")
+            })
+            .collect();
+        requests.extend([
+            IndexQueueItem {
+                target_backend: None,
+                status: "running".to_string(),
+                ..test_request("legacy", "@legacy")
+            },
+            IndexQueueItem {
+                note: Some("Keep this request".to_string()),
+                ..test_request("review", "@review")
+            },
+            IndexQueueItem {
+                status: "running".to_string(),
+                ..test_request("resume", "@resume")
+            },
+            IndexQueueItem {
+                status: "queued".to_string(),
+                ..test_request("start", "@start")
+            },
+        ]);
+        queue.write(&requests).await.expect("seed history");
+        let all = queue.list(1_000).await.expect("default view");
+        assert_eq!(all.len(), 1_000);
+        assert!(all.iter().all(|item| item.status == "rejected"));
+
+        let pending = queue
+            .list_view(IndexQueueView::Pending, 1)
+            .await
+            .expect("pending view");
+        assert_eq!(pending.len(), 1);
+        let request = pending.first().expect("pending request");
+        assert_eq!(request.id, "review");
+        assert_eq!(request.note.as_deref(), Some("Keep this request"));
+
+        let work = queue
+            .list_view(IndexQueueView::RawWork, 2)
+            .await
+            .expect("work view");
+        let ids: Vec<_> = work.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["resume", "start"]);
         let _ = tokio::fs::remove_file(queue.path).await;
     }
 

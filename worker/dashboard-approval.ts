@@ -38,7 +38,7 @@ export async function dashboardApprovalRequest(
     return failure(401, "Invalid approval password");
   }
   url.pathname = url.pathname.replace("/api/dashboard/", "/api/");
-  url.search = list ? "?limit=1000" : "";
+  url.search = list ? "?limit=1000&view=pending" : "";
   const headers = new Headers(request.headers);
   headers.set("Authorization", `Bearer ${env.DASHBOARD_QUEUE_TOKEN}`);
   headers.delete("x-index-queue-token");

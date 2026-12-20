@@ -227,6 +227,7 @@ now="$(date +%s)"
 cooldown_pull="$({
   . "$SCRIPT_DIR/cloud-index-queue-entrypoint.sh"
   queue_request() {
+    [ "$*" = "GET /api/index-requests?limit=1000&view=raw_work" ] || return 1
     printf '{"requests":[{"id":"request-1","handle":"@example","status":"queued","target_backend":"raw"}]}'
   }
   pull_queue_tsv
