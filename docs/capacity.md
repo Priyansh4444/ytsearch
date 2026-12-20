@@ -72,7 +72,7 @@ Each limit grows linearly with the index (about 28 MB per average creator):
 | Volume: active, rollback and staging generations plus the WAL (the base index is in the image) | 6.1 GB of 20 GB | about 3x the corpus |
 | Cold start checksums every generation file before serving | up to 193 s of downtime per restart | already the longest outage a release causes |
 | Publication disk: the build needs `RAW_PUBLICATION_MIN_FREE_BYTES` (8 GB) free and peaks at about 3x its 2.0 GB output plus the 1.16 GB mutation snapshot, about 7 GB | queue worker: extended from 10 to 12 GB on 2026-10-17; portable transcripts and bounded ASR work use 2.44 GB, including 1.53 GB of resumable transcription data | the prior 10 GB volume had only 7.45 GB free and blocked all publication; retain the 8 GB guard and reserve cache space separately. The publication-only builder retains its empty 10 GB volume |
-| Activation request: warm-up is capped at 20 s, but opening and swapping take the rest of the 30 s admin timeout (`ADMIN_REQUEST_TIMEOUT`) | 25.6 s for generation 9737 (2026-10-10); 23.0 s to the active pointer for 9894 (2026-10-12) | soon; a timeout leaves the job unactivated until the worker's next hourly retry, which skips the rebuild |
+| Activation | The publisher allows 120 s per activation. The reader reserves half for warm-up. | On 2026-12-20 three hourly attempts timed out 21–22 s after opening generation metadata under the former 20 s warm-up budget. A timeout keeps the previous generation active and blocks queue progress until publication succeeds. |
 
 The architectural fixes, in order of value:
 

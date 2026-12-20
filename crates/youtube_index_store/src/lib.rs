@@ -66,11 +66,9 @@ pub const RAW_PUBLICATION_API_VERSION: u16 = 1;
 #[cfg(feature = "http-client")]
 pub(crate) const ADMIN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Timeout for the activation request. The reader opens the generation, warms
-/// it for up to its warm budget (20 s) and swaps it in; production took about
-/// 25 s for a 2 GB generation (2026-10-10 and 2026-10-12), which left 5 s under
-/// the admin timeout. A client that gives up mid-activation leaves the job
-/// unactivated until the next publication retry.
+/// The publisher allows extra time for activation because the reader opens,
+/// warms and swaps a generation in this request. The reader budgets half
+/// of this timeout for warm-up.
 pub const ACTIVATION_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
