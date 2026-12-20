@@ -350,6 +350,11 @@ enum ApiError {
     Server(#[from] std::io::Error),
 }
 
+fn request_span(request: &axum::extract::Request) -> tracing::Span {
+    // The default span records the URI, including search text.
+    tracing::debug_span!("request", method = %request.method(), path = request.uri().path())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), ApiError> {
     let _ = dotenvy::dotenv();
@@ -463,7 +468,7 @@ async fn main() -> Result<(), ApiError> {
                 .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]),
         )
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state.clone());
 
     tracing::info!(%bind_addr, "starting ytsearch API");
@@ -767,18 +772,19 @@ async fn search_handler(
         SearchSort::CommentsDesc => search_query.sort_by("comment_count:desc"),
         SearchSort::Relevance => search_query,
     };
+    let channel = non_empty(params.youtuber.as_deref());
     tracing::info!(
-        query,
+        query_bytes = query.len(),
         per_page,
         page,
         ?sort,
         search_page = search_backend_page,
         search_page_size,
-        youtuber = params.youtuber.as_deref().unwrap_or(""),
+        filtered_to_channel = channel.is_some(),
         "search request"
     );
 
-    if let Some(youtuber) = non_empty(params.youtuber.as_deref()) {
+    if let Some(youtuber) = channel {
         search_query = search_query.youtuber_handle(normalize_handle(youtuber));
     }
     if let Some(video_id) = video_id {
@@ -851,7 +857,6 @@ async fn search_handler(
     };
     let body = serde_json::to_vec(&response).map_err(std::io::Error::from)?;
     tracing::info!(
-        query_bytes = query.len(),
         found = backend_found,
         returned_videos = response.videos.len(),
         returned_hits,
@@ -866,7 +871,7 @@ async fn search_handler(
             event: "search_query",
             backend: state.backend_label.clone(),
             query_bytes: query.len(),
-            filtered_to_channel: params.youtuber.is_some(),
+            filtered_to_channel: channel.is_some(),
             page,
             per_page,
             backend_page: search_backend_page,
