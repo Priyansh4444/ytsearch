@@ -64,8 +64,9 @@ scripts/review-index-requests.sh
 
 Keep exactly one queue worker for a JSONL queue file. Public submissions default
 to six requests per client per minute, with an API-process aggregate limit of 30
-per minute and a cap of 10,000 retained rows. Unapproved pending requests expire
-after seven days; approved work is not expired by this policy. Tune
+per minute and a cap of 10,000 retained rows. Pending requests count toward the
+cap regardless of age. At capacity, the API still recognizes duplicate requests
+and returns HTTP 503 for new ones. Tune
 `YTSEARCH_INDEX_REQUEST_RATE_LIMIT_PER_MINUTE` and
 `YTSEARCH_INDEX_QUEUE_MAX_ITEMS` deliberately.
 

@@ -114,11 +114,9 @@ impl IndexQueue {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(ApiError::Server(error)),
         };
-        let now = epoch_seconds();
         Ok(body
             .lines()
             .filter_map(|line| serde_json::from_str::<IndexQueueItem>(line).ok())
-            .filter(|item| !pending_expired(item, now))
             .take(limit)
             .collect())
     }
@@ -242,11 +240,6 @@ fn find_queue_item<'a>(
         .iter_mut()
         .find(|request| request.id == id)
         .ok_or_else(|| ApiError::BadRequest("unknown index request".to_string()))
-}
-
-fn pending_expired(item: &IndexQueueItem, now: u64) -> bool {
-    const PENDING_TTL_SECS: u64 = 7 * 24 * 60 * 60;
-    item.status == "pending" && now.saturating_sub(item.requested_at) >= PENDING_TTL_SECS
 }
 
 #[cfg(test)]
