@@ -220,4 +220,46 @@ mod tests {
             "video abc123 has no usable transcript segments"
         );
     }
+
+    #[test]
+    #[ignore = "release timing harness; run scripts/perf/hot-paths.sh"]
+    #[allow(
+        clippy::print_stdout,
+        clippy::as_conversions,
+        clippy::cast_possible_truncation
+    )]
+    fn workload_chunk_transcript() {
+        let mut transcript = Vec::with_capacity(4_000);
+        for index in 0..4_000 {
+            transcript.push(TranscriptSegment {
+                start_ms: index * 800,
+                end_ms: index * 800 + 700,
+                text: format!("  hello{index}\n\tworld keeps talking about rust  "),
+            });
+        }
+        let chunker = Chunker::new(5);
+        let meta = metadata();
+        let mut checksum = 0_u64;
+        let started = std::time::Instant::now();
+        let iters = 20_u32;
+        for _ in 0..iters {
+            let chunks = chunker
+                .chunks(&meta, std::hint::black_box(&transcript))
+                .expect("chunks");
+            checksum = checksum.wrapping_add(u64::try_from(chunks.len()).unwrap_or(0));
+            checksum = checksum.wrapping_add(u64::try_from(chunks[0].text.len()).unwrap_or(0));
+            checksum = checksum.wrapping_add(
+                chunks[chunks.len() - 1]
+                    .prev_text
+                    .as_ref()
+                    .map_or(0, |text| u64::try_from(text.len()).unwrap_or(0)),
+            );
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        let unit_ns = elapsed_ms.saturating_mul(1_000_000) / u128::from(iters);
+        println!(
+            "BENCH name=chunk_transcript elapsed_ms={elapsed_ms} iters={iters} unit_ns={unit_ns} checksum={}",
+            std::hint::black_box(checksum)
+        );
+    }
 }

@@ -51,10 +51,35 @@ const MAX_POSTING_SHARD_BYTES: u64 = 256 * 1024 * 1024;
 // stream.
 const MAX_BIGRAM_SHARD_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_BIGRAM_TERM_DOCUMENTS: u32 = 50_000;
+
+// Tests compare the position scan with the bigram phrase path. Production
+// search always uses the bigram path when a covered pair proves adjacency.
+#[cfg(test)]
+thread_local! {
+    static PHRASE_BIGRAM_FAST_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn set_phrase_bigram_fast_path(enabled: bool) {
+    PHRASE_BIGRAM_FAST_PATH.set(enabled);
+}
+
+#[cfg(not(test))]
+const fn phrase_bigram_fast_path_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn phrase_bigram_fast_path_enabled() -> bool {
+    PHRASE_BIGRAM_FAST_PATH.get()
+}
 const DOCUMENT_RECORD_SPOOL_FILE: &str = ".documents.meta.spool";
 const DOCUMENTS_FILE: &str = "documents.blocks";
 const METADATA_FILE: &str = "documents.meta";
-const DOCUMENTS_PER_BLOCK: usize = 64;
+// A result reads one moment, but decompresses its whole block. Sixteen keeps
+// that waste small (blocks of 64 took 30% of benchmark search time) for a
+// documents file about 1.17 times as large. Readers take any block size.
+const DOCUMENTS_PER_BLOCK: usize = 16;
 const MOMENT_COALESCE_WINDOW_MS: u32 = 20_000;
 /// Hits returned per video group when a search does not set `group_limit`.
 const DEFAULT_GROUP_LIMIT: u8 = 5;
@@ -212,6 +237,18 @@ mod query_support;
 mod single_token;
 mod skips;
 mod storage;
+/// A JSON object that takes ownership of its values. `json!` copies every
+/// interpolated `Value` through `to_value`, which deep-copied each hit's
+/// document, and every hit again inside its group.
+fn json_object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests;
 mod video_documents;
@@ -874,9 +911,62 @@ impl RawSearchEngine {
         targets: &[u32],
         slop: u8,
     ) -> Result<Vec<u32>> {
+        if slop == 0
+            && phrase.len() == 2
+            && phrase_bigram_fast_path_enabled()
+            && let Some(ids) = self.exact_bigram_phrase_ids(phrase, field, targets)?
+        {
+            return Ok(ids);
+        }
         self.evaluate_positions_for_field(phrase, field, targets, |target, cursors| {
             ordered_phrase_positions_match(cursors, slop).then_some(target)
         })
+    }
+
+    /// Document or video ids where `phrase` is an exact adjacent pair.
+    ///
+    /// `None` means the sidecar does not cover the pair, so the caller must
+    /// read positions. `Some` is authoritative, including an empty vec when a
+    /// covered pair has no adjacent hits.
+    fn exact_bigram_phrase_ids(
+        &self,
+        phrase: &[String],
+        field: IndexedField,
+        targets: &[u32],
+    ) -> Result<Option<Vec<u32>>> {
+        if targets.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let index = match field {
+            IndexedField::Text => self.inner.text_bigrams.as_ref(),
+            IndexedField::Title => self.inner.title_bigrams.as_ref(),
+        };
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let Some(left_term) = phrase.first() else {
+            return Ok(None);
+        };
+        let Some(right_term) = phrase.get(1) else {
+            return Ok(None);
+        };
+        let Some(left) = self.inner.lexicon.lookup(left_term)? else {
+            return Ok(None);
+        };
+        let Some(right) = self.inner.lexicon.lookup(right_term)? else {
+            return Ok(None);
+        };
+        let key = bigram::BigramKey::new(left.term, right.term);
+        if !index.covers(key)? {
+            return Ok(None);
+        }
+        let mut postings = Vec::new();
+        index.lookup_targets_into(key, targets, &mut postings)?;
+        let mut ids = Vec::with_capacity(postings.len());
+        for posting in postings {
+            ids.push(posting.document);
+        }
+        Ok(Some(ids))
     }
 
     fn position_windows_for_field(
@@ -1214,7 +1304,7 @@ impl RawSearchEngine {
             let positions = slots
                 .iter()
                 .map(|&slot| cursors[slot].positions.as_slice())
-                .collect::<Vec<_>>();
+                .collect::<SmallVec<[&[u32]; MAX_PROXIMITY_TOKENS]>>();
             if let Some(value) = evaluate(target, &positions) {
                 output.push(value);
             }
@@ -1933,18 +2023,18 @@ impl RawSearchEngine {
             for document in group.documents {
                 hits.push(self.hit_value(document.document(), highlight_groups, cache)?);
             }
-            grouped_hits.push(json!({
-                "group_key": [video_id],
-                "found": group_found,
-                "hits": hits,
-            }));
+            grouped_hits.push(json_object([
+                ("group_key", json!([video_id])),
+                ("found", json!(group_found)),
+                ("hits", Value::Array(hits)),
+            ]));
         }
-        Ok(json!({
-            "found": found,
-            "total_moments": total_moments,
-            "out_of": self.inner.manifest.documents,
-            "grouped_hits": grouped_hits,
-        }))
+        Ok(json_object([
+            ("found", json!(found)),
+            ("total_moments", json!(total_moments)),
+            ("out_of", json!(self.inner.manifest.documents)),
+            ("grouped_hits", Value::Array(grouped_hits)),
+        ]))
     }
 
     fn format_matches(
@@ -2041,12 +2131,12 @@ impl RawSearchEngine {
         for candidate in matches.into_iter().skip(offset).take(limit) {
             hits.push(self.hit_value(candidate.document(), highlight_groups, cache)?);
         }
-        Ok(json!({
-            "found": found,
-            "total_moments": total_moments,
-            "out_of": self.inner.manifest.documents,
-            "hits": hits,
-        }))
+        Ok(json_object([
+            ("found", json!(found)),
+            ("total_moments", json!(total_moments)),
+            ("out_of", json!(self.inner.manifest.documents)),
+            ("hits", Value::Array(hits)),
+        ]))
     }
 
     fn sort_group_window(
@@ -2134,18 +2224,18 @@ impl RawSearchEngine {
                 {
                     hits.push(self.hit_value(document, &[], &mut cache)?);
                 }
-                grouped_hits.push(json!({
-                    "group_key": [video.id],
-                    "found": 1,
-                    "hits": hits,
-                }));
+                grouped_hits.push(json_object([
+                    ("group_key", json!([video.id])),
+                    ("found", json!(1)),
+                    ("hits", Value::Array(hits)),
+                ]));
             }
-            return Ok(json!({
-                "found": found,
-                "total_moments": found,
-                "out_of": self.inner.manifest.documents,
-                "grouped_hits": grouped_hits,
-            }));
+            return Ok(json_object([
+                ("found", json!(found)),
+                ("total_moments", json!(found)),
+                ("out_of", json!(self.inner.manifest.documents)),
+                ("grouped_hits", Value::Array(grouped_hits)),
+            ]));
         }
 
         let mut documents = (0..self.inner.manifest.documents)
@@ -2180,12 +2270,12 @@ impl RawSearchEngine {
         for document in documents.into_iter().skip(offset).take(limit) {
             hits.push(self.hit_value(document, &[], &mut cache)?);
         }
-        Ok(json!({
-            "found": found,
-            "total_moments": found,
-            "out_of": self.inner.manifest.documents,
-            "hits": hits,
-        }))
+        Ok(json_object([
+            ("found", json!(found)),
+            ("total_moments", json!(found)),
+            ("out_of", json!(self.inner.manifest.documents)),
+            ("hits", Value::Array(hits)),
+        ]))
     }
 
     /// Returns a document's metadata record and the video it belongs to.
@@ -2246,10 +2336,43 @@ impl RawSearchEngine {
         {
             highlights.push(json!({ "field": "title", "snippet": snippet }));
         }
-        Ok(json!({ "document": source, "highlights": highlights }))
+        Ok(json_object([
+            ("document", source),
+            ("highlights", Value::Array(highlights)),
+        ]))
     }
 
     fn document_value(&self, document: u32, cache: &mut BlockCache) -> Result<Value> {
+        Ok(serde_json::from_slice(
+            self.document_bytes(document, cache)?,
+        )?)
+    }
+
+    /// A moment's `text`, borrowed from its decoded block where it has no
+    /// escapes. Parses only that field; a document the narrow parse rejects
+    /// (a non-string or repeated `text`) is read in full as before.
+    fn document_text<'c>(
+        &self,
+        document: u32,
+        cache: &'c mut BlockCache,
+    ) -> Result<Option<std::borrow::Cow<'c, str>>> {
+        #[derive(Deserialize)]
+        struct TextField<'a> {
+            #[serde(borrow, default)]
+            text: Option<std::borrow::Cow<'a, str>>,
+        }
+        let bytes = self.document_bytes(document, cache)?;
+        if let Ok(field) = serde_json::from_slice::<TextField<'_>>(bytes) {
+            return Ok(field.text);
+        }
+        let value: Value = serde_json::from_slice(bytes)?;
+        Ok(value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|text| std::borrow::Cow::Owned(text.to_string())))
+    }
+
+    fn document_bytes<'c>(&self, document: u32, cache: &'c mut BlockCache) -> Result<&'c [u8]> {
         let record = self.inner.metadata.document(document)?;
         if let std::collections::hash_map::Entry::Vacant(entry) = cache.blocks.entry(record.block) {
             let block = self.inner.metadata.block(record.block)?;
@@ -2285,10 +2408,9 @@ impl RawSearchEngine {
         let end = start
             .checked_add(record.length as usize)
             .ok_or_else(|| Error::Corrupt("document range overflows".to_string()))?;
-        let bytes = block
+        block
             .get(start..end)
-            .ok_or_else(|| Error::Corrupt("document extends beyond decoded block".to_string()))?;
-        Ok(serde_json::from_slice(bytes)?)
+            .ok_or_else(|| Error::Corrupt("document extends beyond decoded block".to_string()))
     }
 
     pub(crate) fn search_channels(&self, params: &SearchParams) -> Result<Value> {
