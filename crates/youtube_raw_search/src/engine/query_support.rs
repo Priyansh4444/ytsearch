@@ -322,6 +322,18 @@ pub(super) fn union_all(mut lists: Vec<Vec<DocMatch>>) -> Vec<DocMatch> {
     union
 }
 
+fn combine_matches(left: DocMatch, right: DocMatch) -> DocMatch {
+    let mut combined = DocMatch::new(
+        left.document(),
+        left.score + right.score,
+        left.matches_text() || right.matches_text(),
+    );
+    combined.set_exact_mask(left.exact_mask() | right.exact_mask());
+    combined.set_ordered_phrase(left.ordered_phrase() || right.ordered_phrase());
+    combined.set_all_retained_exact(left.all_retained_exact() || right.all_retained_exact());
+    combined
+}
+
 pub(super) fn union_sorted_ids(left: Vec<u32>, right: Vec<u32>) -> Vec<u32> {
     merge_sorted(left, right, |id| *id, |left, _| left)
 }
@@ -331,24 +343,13 @@ pub(super) fn union_sorted(left: Vec<DocMatch>, right: Vec<DocMatch>) -> Vec<Doc
         left,
         right,
         |candidate| candidate.document(),
-        |left, right| {
-            let mut combined = DocMatch::new(
-                left.document(),
-                left.score + right.score,
-                left.matches_text() || right.matches_text(),
-            );
-            combined.set_exact_mask(left.exact_mask() | right.exact_mask());
-            combined.set_ordered_phrase(left.ordered_phrase() || right.ordered_phrase());
-            combined
-                .set_all_retained_exact(left.all_retained_exact() || right.all_retained_exact());
-            combined
-        },
+        combine_matches,
     )
 }
 
 /// Merges two lists sorted by `key`, combining the two items of a shared key.
 #[inline]
-fn merge_sorted<T>(
+fn merge_sorted<T: Copy>(
     left: Vec<T>,
     right: Vec<T>,
     key: impl Fn(&T) -> u32,
@@ -361,30 +362,30 @@ fn merge_sorted<T>(
         return left;
     }
     let mut output = Vec::with_capacity(left.len().saturating_add(right.len()));
-    let mut left = left.into_iter().peekable();
-    let mut right = right.into_iter().peekable();
-    loop {
-        match (left.peek(), right.peek()) {
-            (Some(left_value), Some(right_value)) => match key(left_value).cmp(&key(right_value)) {
-                Ordering::Less => output.push(left.next().expect("peeked left")),
-                Ordering::Greater => output.push(right.next().expect("peeked right")),
-                Ordering::Equal => {
-                    let left_value = left.next().expect("peeked left");
-                    let right_value = right.next().expect("peeked right");
-                    output.push(combine(left_value, right_value));
-                }
-            },
-            (Some(_), None) => {
-                output.extend(left);
-                break;
+    // Walking borrowed slices copies each item once; owning iterators behind
+    // `peekable` moved every item through an `Option` first.
+    let (mut left_rest, mut right_rest) = (left.as_slice(), right.as_slice());
+    while let (Some((&left_value, left_tail)), Some((&right_value, right_tail))) =
+        (left_rest.split_first(), right_rest.split_first())
+    {
+        match key(&left_value).cmp(&key(&right_value)) {
+            Ordering::Less => {
+                output.push(left_value);
+                left_rest = left_tail;
             }
-            (None, Some(_)) => {
-                output.extend(right);
-                break;
+            Ordering::Greater => {
+                output.push(right_value);
+                right_rest = right_tail;
             }
-            (None, None) => break,
+            Ordering::Equal => {
+                output.push(combine(left_value, right_value));
+                left_rest = left_tail;
+                right_rest = right_tail;
+            }
         }
     }
+    output.extend_from_slice(left_rest);
+    output.extend_from_slice(right_rest);
     output
 }
 
