@@ -191,9 +191,10 @@ ends with `result.json`, which attests the full source commit, corpus digest,
 and resolved reader and builder image digests. The runner passes the admin key
 through a mode-600 temporary header file instead of a command argument.
 
-Direct Raw benchmark requests bypass the API's creator-alias resolution. Keep
-case filters and expected handles canonical (`@t3dotgg`, not the API alias
-`@theo`); the expected video IDs and snippet tokens remain independent contracts.
+Direct Raw requests bypass creator aliases. The isolated corpus stores
+`@t3dotgg`. Preserve that handle, the expected video IDs and the snippet checks
+for the gate. For production timing comparisons, check the active handles
+first. See [reader performance](../playbooks/reader-performance.md#traps).
 
 ## Failure handling
 
@@ -245,3 +246,12 @@ model and Qdrant on the retained canary volume (about 900 MB RSS on 2026-11-16).
 Staging and the gate now enforce the isolated path before starting. This does
 not change production hybrid search; validate the real co-located deployment
 and browser E2E separately after a passing Raw gate.
+
+On 2026-12-21 the reader passed lexical readiness while Qdrant could not read
+its root-owned configuration. A build under `umask 077` had copied the public
+YAML with mode `0600`. The overlay now sets `0644` explicitly and tests access
+as `rawsearch`. For the next reader promotion, inspect Fly's `config.init.exec`.
+The temporary override on `79e4124` sets that file mode before executing the
+entrypoint. Clear this override when deploying the verified fixed image and
+preserve the other init settings. After startup, request `mode=hybrid` and
+check the **returned** mode. HTTP 200 alone can mean lexical fallback.
