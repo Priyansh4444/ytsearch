@@ -397,7 +397,7 @@ impl RawSearchEngine {
 
     fn open_with_validation(index_path: &Path, validation: ManifestValidation) -> Result<Self> {
         let manifest: Manifest =
-            serde_json::from_reader(BufReader::new(File::open(index_path.join(MANIFEST_FILE))?))?;
+            serde_json::from_slice(&fs::read(index_path.join(MANIFEST_FILE))?)?;
         // Schemas 5 and 8 are retired (no production generation used them).
         // Schema 6 remains the immutable base index; published generations
         // are schema 7, or schema 9 (7 plus accelerators).
@@ -425,8 +425,10 @@ impl RawSearchEngine {
             schema_version = manifest.schema_version,
             "opening raw generation metadata and indexes"
         );
+        // serde_json parses a slice about twice as fast as a reader, which it
+        // pulls one byte at a time. The bytes are freed right after parsing.
         let videos: Vec<VideoMeta> =
-            serde_json::from_reader(BufReader::new(File::open(index_path.join(VIDEOS_FILE))?))?;
+            serde_json::from_slice(&fs::read(index_path.join(VIDEOS_FILE))?)?;
         // Scans treat a video whose span equals its length as one contiguous
         // run, which holds only if its documents ascend strictly.
         if !videos
@@ -438,7 +440,7 @@ impl RawSearchEngine {
             ));
         }
         let channels: Vec<Value> =
-            serde_json::from_reader(BufReader::new(File::open(index_path.join(CHANNELS_FILE))?))?;
+            serde_json::from_slice(&fs::read(index_path.join(CHANNELS_FILE))?)?;
         let lexicon = Lexicon::open(&index_path.join(LEXICON_FILE))?;
         let fuzzy = FuzzyIndex::open(index_path, lexicon.count)?;
         let postings = MappedFile::open(&index_path.join(POSTINGS_FILE), POSTINGS_MAGIC)?;
