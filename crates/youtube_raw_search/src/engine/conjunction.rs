@@ -516,17 +516,13 @@ impl RawSearchEngine {
         block_cache: &mut BlockCache,
     ) -> Result<Vec<DocMatch>> {
         let mut matches = Vec::with_capacity(targets.len());
+        let mut counts = TermCounts::new(std::slice::from_ref(plan));
         for target in targets {
             let document = target.document();
             let (record, video) = self.document_video(document)?;
             let text = self.document_text(document, block_cache)?;
-            let text_tokens = text
-                .as_deref()
-                .map(ordered_token_slices)
-                .unwrap_or_default();
-            let title_tokens = ordered_token_slices(&video.title);
-            let contribution =
-                self.plan_document_contribution(plan, record, &text_tokens, &title_tokens);
+            counts.count(text.as_deref().unwrap_or_default(), &video.title);
+            let contribution = self.plan_document_contribution(plan, record, &counts);
             if contribution.matched {
                 matches.push(DocMatch::with_exact_mask(
                     document,
@@ -546,20 +542,16 @@ impl RawSearchEngine {
         block_cache: &mut BlockCache,
     ) -> Result<Vec<DocMatch>> {
         let mut matches = Vec::with_capacity(targets.len());
+        let mut counts = TermCounts::new(plans);
         'documents: for target in targets {
             let document = target.document();
             let (record, video) = self.document_video(document)?;
             let text = self.document_text(document, block_cache)?;
-            let text_tokens = text
-                .as_deref()
-                .map(ordered_token_slices)
-                .unwrap_or_default();
-            let title_tokens = ordered_token_slices(&video.title);
+            counts.count(text.as_deref().unwrap_or_default(), &video.title);
             let mut combined = *target;
 
             for plan in plans {
-                let contribution =
-                    self.plan_document_contribution(plan, record, &text_tokens, &title_tokens);
+                let contribution = self.plan_document_contribution(plan, record, &counts);
                 if !contribution.matched {
                     continue 'documents;
                 }
@@ -579,15 +571,13 @@ impl RawSearchEngine {
         &self,
         plan: &TermPlan,
         record: DocumentRecord,
-        text_tokens: &[std::borrow::Cow<'_, str>],
-        title_tokens: &[std::borrow::Cow<'_, str>],
+        counts: &TermCounts<'_>,
     ) -> TargetContribution {
         let mut contribution = TargetContribution::default();
         for alternative in &plan.alternatives {
             let idf = self.estimated_entry_idf(alternative.entry);
             if alternative.fields.text
-                && let Some((frequency, first_position)) =
-                    token_stats(text_tokens, &alternative.term)
+                && let Some((frequency, first_position)) = counts.text(&alternative.term)
             {
                 contribution.score += bm25(
                     frequency,
@@ -605,8 +595,7 @@ impl RawSearchEngine {
                 contribution.matches_text = true;
             }
             if alternative.fields.title
-                && let Some((frequency, first_position)) =
-                    token_stats(title_tokens, &alternative.term)
+                && let Some((frequency, first_position)) = counts.title(&alternative.term)
             {
                 contribution.score += idf
                     * TITLE_QUERY_WEIGHT
@@ -1555,24 +1544,128 @@ fn prefer_document_validation(targets: usize, remaining: &[TermPlan]) -> bool {
     estimated_postings >= document_validation_cost
 }
 
-fn token_stats(tokens: &[std::borrow::Cow<'_, str>], term: &str) -> Option<(u32, u32)> {
-    let mut frequency = 0_u32;
-    let mut first_position = 0_u32;
-    for (position, token) in tokens.iter().enumerate() {
-        if token != term {
-            continue;
+/// How often each term of a set of plans occurs in a moment's text and its
+/// title, and at which token each first occurs. One pass over each string
+/// compares its tokens with the terms in place, so no token is allocated
+/// unless it has non-ASCII letters to lowercase.
+struct TermCounts<'p> {
+    terms: Vec<&'p str>,
+    /// Frequency and first position per term, in the text and in the title.
+    text: Vec<(u32, u32)>,
+    title: Vec<(u32, u32)>,
+}
+
+impl<'p> TermCounts<'p> {
+    fn new(plans: &'p [TermPlan]) -> Self {
+        let mut terms: Vec<&str> = Vec::new();
+        for alternative in plans.iter().flat_map(|plan| &plan.alternatives) {
+            if !terms.contains(&alternative.term.as_str()) {
+                terms.push(&alternative.term);
+            }
         }
-        if frequency == 0 {
-            first_position = u32::try_from(position).unwrap_or(u32::MAX);
+        let empty = vec![(0, 0); terms.len()];
+        Self {
+            terms,
+            text: empty.clone(),
+            title: empty,
         }
-        frequency = frequency.saturating_add(1);
     }
-    (frequency > 0).then_some((frequency, first_position))
+
+    fn count(&mut self, text: &str, title: &str) {
+        count_terms(text, &self.terms, &mut self.text);
+        count_terms(title, &self.terms, &mut self.title);
+    }
+
+    fn text(&self, term: &str) -> Option<(u32, u32)> {
+        Self::stats(&self.terms, &self.text, term)
+    }
+
+    fn title(&self, term: &str) -> Option<(u32, u32)> {
+        Self::stats(&self.terms, &self.title, term)
+    }
+
+    fn stats(terms: &[&str], counts: &[(u32, u32)], term: &str) -> Option<(u32, u32)> {
+        let index = terms.iter().position(|candidate| *candidate == term)?;
+        counts
+            .get(index)
+            .copied()
+            .filter(|&(frequency, _)| frequency > 0)
+    }
+}
+
+/// Fills `counts[i]` with how often `terms[i]` occurs among the lowercased
+/// alphanumeric runs of `value`, as `ordered_tokens` gives them, and the
+/// index of its first occurrence.
+fn count_terms(value: &str, terms: &[&str], counts: &mut [(u32, u32)]) {
+    counts.fill((0, 0));
+    let tokens = value
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty());
+    for (position, token) in tokens.enumerate() {
+        let lowered;
+        let (token, ascii) = if token.is_ascii() {
+            (token, true)
+        } else {
+            // Per character, as the index does: `str::to_lowercase` would
+            // give a word-final sigma its final form.
+            lowered = token
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>();
+            (lowered.as_str(), false)
+        };
+        for (term, count) in terms.iter().zip(counts.iter_mut()) {
+            // Terms are lowercase, so an ASCII token equals one exactly when
+            // it equals it ignoring ASCII case.
+            let equal = if ascii {
+                token.eq_ignore_ascii_case(term)
+            } else {
+                token == *term
+            };
+            if !equal {
+                continue;
+            }
+            if count.0 == 0 {
+                count.1 = u32::try_from(position).unwrap_or(u32::MAX);
+            }
+            count.0 = count.0.saturating_add(1);
+        }
+    }
 }
 
 #[cfg(test)]
 mod strategy_tests {
     use super::*;
+
+    #[test]
+    fn term_counts_match_counting_the_owned_tokens() {
+        let terms = ["the", "cafe", "café", "σοφος", "x86", "istanbul"];
+        for value in [
+            "The THE the, then",
+            "Café CAFÉ cafe",
+            "ΣΟΦΟΣ σοφος",
+            "x86 X86_64 x86",
+            "İstanbul istanbul",
+            "",
+        ] {
+            let mut counts = vec![(0, 0); terms.len()];
+            count_terms(value, &terms, &mut counts);
+            let tokens = ordered_tokens(value);
+            for (term, &(frequency, first)) in terms.iter().zip(&counts) {
+                let positions = tokens
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, token)| token == term)
+                    .map(|(position, _)| u32::try_from(position).unwrap_or(u32::MAX))
+                    .collect::<Vec<_>>();
+                let expected_frequency = u32::try_from(positions.len()).unwrap_or(u32::MAX);
+                assert_eq!(frequency, expected_frequency, "{value} {term}");
+                if let Some(&expected_first) = positions.first() {
+                    assert_eq!(first, expected_first, "{value} {term}");
+                }
+            }
+        }
+    }
 
     fn plan(estimated_documents: u64) -> TermPlan {
         TermPlan {
