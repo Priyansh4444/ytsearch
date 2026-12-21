@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use memmap2::{Mmap, MmapOptions};
-use std::{fs::File, path::Path};
+use std::{fs::File, path::Path, sync::Arc};
 
 pub const LEXICON_MAGIC: &[u8; 8] = b"RAWLEX01";
 pub const POSTINGS_MAGIC: &[u8; 8] = b"RAWPOS01";
@@ -17,21 +17,60 @@ pub const BLOCK_RECORD_BYTES: usize = 16;
 const PREFETCH_PAGE_BYTES: usize = 4096;
 
 pub struct MappedFile {
-    bytes: Mmap,
+    bytes: Arc<Mmap>,
+}
+
+fn map_read_only(file: &File) -> std::io::Result<Arc<Mmap>> {
+    // SAFETY: published index files are immutable. Replacement publishes a
+    // different inode, and every typed read below performs bounds checks.
+    unsafe { MmapOptions::new().map(file) }.map(Arc::new)
+}
+
+// Publication hard-links unchanged files. Mapping each link separately counts
+// the same pages twice in process RSS while both generations serve searches.
+// A live mapping pins its inode even after unlink. Weak handles let the last
+// reader release the mapping without waiting for another publication.
+#[cfg(unix)]
+fn map_immutable(file: &File, metadata: &std::fs::Metadata) -> std::io::Result<Arc<Mmap>> {
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::MetadataExt,
+        sync::{Mutex, Weak},
+    };
+
+    type FileIdentity = (u64, u64, u64);
+    static LIVE: Mutex<BTreeMap<FileIdentity, Weak<Mmap>>> = Mutex::new(BTreeMap::new());
+
+    let key = (metadata.dev(), metadata.ino(), metadata.len());
+    let mut live = LIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    live.retain(|_, mapping| mapping.strong_count() > 0);
+    if let Some(mapping) = live.get(&key).and_then(Weak::upgrade) {
+        return Ok(mapping);
+    }
+    let mapping = map_read_only(file)?;
+    live.insert(key, Arc::downgrade(&mapping));
+    drop(live);
+    Ok(mapping)
 }
 
 impl MappedFile {
     pub fn open(path: &Path, magic: &[u8; 8]) -> Result<Self> {
         let file = File::open(path)?;
-        if file.metadata()?.len() < HEADER_BYTES as u64 {
+        let metadata = file.metadata()?;
+        let length = usize::try_from(metadata.len())
+            .map_err(|_| Error::Corrupt(format!("{} is too large to map", path.display())))?;
+        if length < HEADER_BYTES {
             return Err(Error::Corrupt(format!(
                 "{} is shorter than its header",
                 path.display()
             )));
         }
-        // SAFETY: experiment indexes are immutable after an atomic build and the server exposes
-        // no write API. The mapping is read-only and every typed read below performs bounds checks.
-        let bytes = unsafe { MmapOptions::new().map(&file)? };
+        #[cfg(unix)]
+        let bytes = map_immutable(&file, &metadata)?;
+        #[cfg(not(unix))]
+        let bytes = map_read_only(&file)?;
         if bytes.get(..8) != Some(magic.as_slice()) {
             return Err(Error::Corrupt(format!(
                 "{} has the wrong magic",
@@ -161,6 +200,60 @@ pub fn read_varint(bytes: &[u8], cursor: &mut usize, end: usize) -> Result<u32> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_generations_share_one_mapping_and_validate_each_open()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let active = dir.path().join("active");
+        let incoming = dir.path().join("incoming");
+        std::fs::write(&active, b"RAWPOS01original")?;
+        let current = MappedFile::open(&active, POSTINGS_MAGIC)?;
+        std::fs::hard_link(&active, &incoming)?;
+
+        let next = MappedFile::open(&incoming, POSTINGS_MAGIC)?;
+        if !Arc::ptr_eq(&current.bytes, &next.bytes) {
+            return Err("hard-linked index mapped twice".into());
+        }
+        if !matches!(
+            MappedFile::open(&incoming, LEXICON_MAGIC),
+            Err(Error::Corrupt(_))
+        ) {
+            return Err("reused mapping did not validate its magic".into());
+        }
+
+        let weak = Arc::downgrade(&current.bytes);
+        drop(current);
+        std::fs::remove_file(&active)?;
+        if next.bytes() != b"RAWPOS01original" {
+            return Err("removing the old generation invalidated the new one".into());
+        }
+        drop(next);
+        if weak.upgrade().is_some() {
+            return Err("mapping outlived the last reader".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_length_replacement_keeps_existing_readers_on_the_previous_inode()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let active = dir.path().join("active");
+        let incoming = dir.path().join("incoming");
+        std::fs::write(&active, b"RAWPOS01original")?;
+        let current = MappedFile::open(&active, POSTINGS_MAGIC)?;
+
+        std::fs::write(&incoming, b"RAWPOS01modified")?;
+        std::fs::rename(&incoming, &active)?;
+        let next = MappedFile::open(&active, POSTINGS_MAGIC)?;
+        if current.bytes() != b"RAWPOS01original" || next.bytes() != b"RAWPOS01modified" {
+            return Err("readers did not retain independent generations".into());
+        }
+        Ok(())
+    }
 
     #[test]
     fn varints_round_trip_boundaries() {
