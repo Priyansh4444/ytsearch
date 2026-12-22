@@ -43,7 +43,7 @@ pub(crate) struct IndexActivity {
 /// Select actionable rows before applying the response limit.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum IndexQueueView {
+pub(super) enum IndexQueueView {
     #[default]
     All,
     Pending,
@@ -135,7 +135,7 @@ impl IndexQueue {
         self.list_view(IndexQueueView::All, limit).await
     }
 
-    pub(crate) async fn list_view(
+    pub(super) async fn list_view(
         &self,
         view: IndexQueueView,
         limit: usize,
