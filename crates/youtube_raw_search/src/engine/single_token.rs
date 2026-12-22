@@ -485,10 +485,16 @@ impl RawSearchEngine {
         if !work.charge(left.posting_work.saturating_add(right.posting_work)) {
             return Ok(None);
         }
-        let matches = intersect_sorted(
-            self.matches_for_entry(left.entry, fields)?,
-            self.matches_for_entry(right.entry, fields)?,
-        );
+        // Score the shorter list in full and the longer one only where the two
+        // can meet. Adding two scores gives the same sum in either order.
+        let (shorter, longer) = if left.posting_work <= right.posting_work {
+            (left.entry, right.entry)
+        } else {
+            (right.entry, left.entry)
+        };
+        let matches = self.matches_for_entry(shorter, fields)?;
+        let hits = self.matches_for_entry_targets(longer, fields, &matches)?;
+        let matches = intersect_sorted(matches, hits);
         Ok((!matches.is_empty()).then_some(matches))
     }
 

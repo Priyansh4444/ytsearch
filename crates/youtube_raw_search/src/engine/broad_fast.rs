@@ -75,21 +75,18 @@ pub(super) fn accelerated_group_order(sort_by: Option<&str>) -> Option<GroupOrde
     }
 }
 
-/// How many matched documents ahead the broad scan prefetches metadata.
-const PREFETCH_DOCUMENTS: usize = 16;
-
-struct DocumentBits {
+pub(super) struct DocumentBits {
     words: Vec<u64>,
 }
 
 impl DocumentBits {
-    fn new(documents: u32) -> Self {
+    pub(super) fn new(documents: u32) -> Self {
         Self {
             words: vec![0; (documents as usize).div_ceil(64)],
         }
     }
 
-    fn set(&mut self, document: u32) {
+    pub(super) fn set(&mut self, document: u32) {
         self.words[(document / 64) as usize] |= 1 << (document % 64);
     }
 
@@ -108,7 +105,7 @@ impl DocumentBits {
         }
     }
 
-    fn contains(&self, document: u32) -> bool {
+    pub(super) fn contains(&self, document: u32) -> bool {
         self.words[(document / 64) as usize] & (1 << (document % 64)) != 0
     }
 
@@ -124,12 +121,37 @@ impl DocumentBits {
         }
     }
 
+    fn len(&self) -> usize {
+        let ones = self.words.iter().map(|word| u64::from(word.count_ones()));
+        usize::try_from(ones.sum::<u64>()).unwrap_or(usize::MAX)
+    }
+
     fn any_in(&self, documents: std::ops::Range<u32>) -> bool {
-        self.ones_in(documents).next().is_some()
+        self.first_in(documents).is_some()
+    }
+
+    pub(super) fn first_in(&self, documents: std::ops::Range<u32>) -> Option<u32> {
+        let first = documents.start / 64;
+        for index in first..documents.end.div_ceil(64) {
+            let mut word = *self.words.get(usize::try_from(index).ok()?)?;
+            if index == first {
+                word &= u64::MAX << (documents.start % 64);
+            }
+            if word != 0 {
+                let document = index
+                    .saturating_mul(64)
+                    .saturating_add(word.trailing_zeros());
+                return (document < documents.end).then_some(document);
+            }
+        }
+        None
     }
 
     /// Set documents in `documents`, ascending.
-    fn ones_in(&self, documents: std::ops::Range<u32>) -> impl Iterator<Item = u32> + '_ {
+    pub(super) fn ones_in(
+        &self,
+        documents: std::ops::Range<u32>,
+    ) -> impl Iterator<Item = u32> + '_ {
         let (start, end) = (documents.start, documents.end);
         let first = (start / 64) as usize;
         let last = (end as usize).div_ceil(64).min(self.words.len());
@@ -279,25 +301,10 @@ impl RawSearchEngine {
 
         // Plans are independent; build them in parallel and combine them in
         // plan order.
-        let analyses = std::thread::scope(|scope| {
-            let handles = plans
-                .iter()
-                .zip(&stored_bounds)
-                .map(|(plan, stored_bound)| {
-                    scope.spawn(move || {
-                        self.analyze_plan(plan, stored_bound.as_ref(), window_documents)
-                    })
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| Error::Corrupt("plan analysis panicked".to_string()))?
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let analyses = partition::in_parallel(
+            plans.iter().zip(&stored_bounds).collect(),
+            |(plan, stored_bound)| self.analyze_plan(plan, stored_bound.as_ref(), window_documents),
+        )?;
         for analysis in analyses {
             for (window, bound) in window_bounds.iter_mut().zip(&analysis.window_bounds) {
                 *window += bound;
@@ -315,54 +322,14 @@ impl RawSearchEngine {
             return Ok(None);
         };
 
-        let partitions = self.scan_document_partitions(|range| {
-            let mut counters: Vec<Option<MomentCounter>> = Vec::new();
-            counters.resize_with(self.inner.videos.len(), || None);
-            let mut matched_documents = 0_usize;
-            let metadata = &self.inner.metadata;
-            let mut ahead = matched.ones_in(range.clone());
-            for document in ahead.by_ref().take(PREFETCH_DOCUMENTS) {
-                metadata.prefetch_search_document(document);
-            }
-            for document in matched.ones_in(range) {
-                if let Some(next) = ahead.next() {
-                    metadata.prefetch_search_document(next);
-                }
-                matched_documents += 1;
-                let record = metadata.search_document(document)?;
-                let counter = counters
-                    .get_mut(record.video as usize)
-                    .ok_or_else(|| Error::Corrupt("document video is out of bounds".to_string()))?
-                    .get_or_insert_with(MomentCounter::default);
-                if text_any.contains(document) {
-                    counter.record(record.t_start_ms);
-                }
-            }
-            Ok((matched_documents, counters))
-        })?;
-        let mut totals = BroadTotals {
-            documents: 0,
-            found: 0,
-            total_moments: 0,
+        // Only transcript matches are moments.
+        text_any.and_assign(&matched);
+        let (videos, total_moments) = self.count_matches(&matched, &text_any)?;
+        let totals = BroadTotals {
+            documents: matched.len(),
+            found: videos.len(),
+            total_moments,
         };
-        let mut videos = Vec::new();
-        for (matched_documents, counters) in partitions {
-            totals.documents += matched_documents;
-            for (video, counter) in counters.iter().enumerate() {
-                if let Some(counter) = counter {
-                    totals.found += 1;
-                    totals.total_moments += counter.visible();
-                    videos.push(video as u32);
-                }
-            }
-        }
-        videos.sort_unstable();
-        videos.dedup();
-        if videos.len() != totals.found {
-            return Err(Error::Corrupt(
-                "a video's documents span two scan partitions".to_string(),
-            ));
-        }
         Ok(Some(BroadAnalysis {
             totals,
             matched,
@@ -371,6 +338,40 @@ impl RawSearchEngine {
             window_masks,
             window_bounds,
         }))
+    }
+
+    /// The videos with a match, ascending, and their visible moments. A video
+    /// matched only by its title shows one moment.
+    fn count_matches(
+        &self,
+        matched: &DocumentBits,
+        text: &DocumentBits,
+    ) -> Result<(Vec<u32>, usize)> {
+        let videos = (0_u32..).zip(&self.inner.videos).collect::<Vec<_>>();
+        let share = videos
+            .len()
+            .div_ceil(partition::DocumentPartition::parts())
+            .max(1);
+        let counts = partition::in_parallel(videos.chunks(share).collect(), |videos| {
+            let (mut found, mut total_moments) = (Vec::new(), 0_usize);
+            for &(video, meta) in videos {
+                let is_match = match &meta.documents {
+                    video_documents::VideoDocuments::Run(run) => matched.any_in(run.clone()),
+                    video_documents::VideoDocuments::List(list) => {
+                        list.iter().any(|&document| matched.contains(document))
+                    }
+                };
+                if is_match {
+                    found.push(video);
+                    let moments = self.count_moments(text, &meta.documents)?.max(1);
+                    total_moments = total_moments.saturating_add(moments);
+                }
+            }
+            Ok((found, total_moments))
+        })?;
+        let total_moments = counts.iter().map(|(_, moments)| moments).sum();
+        let found = counts.into_iter().flat_map(|(found, _)| found).collect();
+        Ok((found, total_moments))
     }
 
     /// One plan's text and match sets, and its window bound and mask
@@ -755,11 +756,15 @@ impl RawSearchEngine {
             }
         };
         let mut ranked = videos.to_vec();
-        ranked.sort_unstable_by_key(|&video| std::cmp::Reverse(key(video)));
-        if required < ranked.len() {
-            let boundary = key(ranked[required.saturating_sub(1)]);
-            let end = ranked.partition_point(|&video| key(video) >= boundary);
-            ranked.truncate(if required == 0 { 0 } else { end });
+        match required.checked_sub(1) {
+            None => ranked.clear(),
+            Some(last) if required < ranked.len() => {
+                let mut keys = videos.iter().map(|&video| key(video)).collect::<Vec<_>>();
+                let (_, &mut boundary, _) =
+                    keys.select_nth_unstable_by_key(last, |&key| std::cmp::Reverse(key));
+                ranked.retain(|&video| key(video) >= boundary);
+            }
+            Some(_) => {}
         }
         (ranked.len() <= MAX_FIELD_SORT_GROUPS.max(required)).then_some(ranked)
     }

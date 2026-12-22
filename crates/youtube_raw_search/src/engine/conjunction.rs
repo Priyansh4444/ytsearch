@@ -983,38 +983,36 @@ impl RawSearchEngine {
         idf: f32,
         contributions: &mut [TargetContribution],
     ) -> Result<()> {
-        // Title postings arrive in non-decreasing video order, so a merge
-        // against targets sorted by video replaces a hash lookup per posting.
-        let mut targets_by_video = Vec::with_capacity(targets.len());
-        for (index, target) in targets.iter().enumerate() {
-            let video = self.inner.metadata.document(target.document())?.video;
-            targets_by_video.push((video, index));
-        }
-        targets_by_video.sort_unstable();
-        let mut pending = targets_by_video.as_slice();
         self.visit_title_postings(entry, fields.prioritize_position, |posting| {
-            while let Some((&(video, _), rest)) = pending.split_first()
-                && video < posting.video
-            {
-                pending = rest;
-            }
-            let mut indices = pending
-                .iter()
-                .take_while(|&&(video, _)| video == posting.video)
-                .peekable();
-            if indices.peek().is_none() {
-                return Ok(());
-            }
             let score = posting.score(idf, fields.prioritize_position);
-            for &(_, index) in indices {
-                let contribution = &mut contributions[index];
+            let contribute = |contribution: &mut TargetContribution| {
                 contribution.score += score;
                 contribution.exact_mask |= fields.exact_mask;
                 contribution.matched = true;
+            };
+            match &self.video_meta(posting.video)?.documents {
+                video_documents::VideoDocuments::Run(run) => {
+                    let first = targets.partition_point(|target| target.document() < run.start);
+                    targets
+                        .iter()
+                        .zip(contributions.iter_mut())
+                        .skip(first)
+                        .take_while(|(target, _)| target.document() < run.end)
+                        .for_each(|(_, contribution)| contribute(contribution));
+                }
+                video_documents::VideoDocuments::List(list) => {
+                    for document in list {
+                        if let Ok(index) =
+                            targets.binary_search_by_key(document, |target| target.document())
+                            && let Some(contribution) = contributions.get_mut(index)
+                        {
+                            contribute(contribution);
+                        }
+                    }
+                }
             }
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 }
 

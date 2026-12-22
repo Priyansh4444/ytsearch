@@ -56,9 +56,10 @@ impl DocumentPartition {
             None
         });
         let _ = inner.partition.set(plan);
+        moments::MomentSpans::plan_now(inner);
     }
 
-    fn parts() -> usize {
+    pub(super) fn parts() -> usize {
         std::thread::available_parallelism()
             .map_or(1, NonZeroUsize::get)
             .min(MAX_PARTITIONS)
@@ -250,6 +251,33 @@ pub(super) fn merge_disjoint_groups(
     Ok(())
 }
 
+/// Runs `work` on every item at once, the first on this thread, and returns
+/// the results in item order.
+pub(super) fn in_parallel<I, T, F>(items: Vec<I>, work: F) -> Result<Vec<T>>
+where
+    I: Send,
+    T: Send,
+    F: Fn(I) -> Result<T> + Sync,
+{
+    let work = &work;
+    std::thread::scope(|scope| {
+        let mut items = items.into_iter();
+        let first = items.next();
+        let spawned = items
+            .map(|item| scope.spawn(move || work(item)))
+            .collect::<Vec<_>>();
+        let first = first.map(work);
+        first
+            .into_iter()
+            .chain(spawned.into_iter().map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| Error::Corrupt("parallel search panicked".to_string()))?
+            }))
+            .collect()
+    })
+}
+
 impl RawSearchEngine {
     /// Runs `scan` over the planned partitions, in parallel, and returns the
     /// results in document order. Without a plan, `scan` covers every document.
@@ -272,28 +300,7 @@ impl RawSearchEngine {
             .zip(ends)
             .map(|(start, end)| start..end)
             .collect::<Vec<_>>();
-        let (first, rest) = ranges
-            .split_first()
-            .ok_or_else(|| Error::Corrupt("document partition is empty".to_string()))?;
-        std::thread::scope(|scope| {
-            let spawned = rest
-                .iter()
-                .map(|range| {
-                    let scan = &scan;
-                    scope.spawn(move || scan(range.clone()))
-                })
-                .collect::<Vec<_>>();
-            let mut results = Vec::with_capacity(ranges.len());
-            results.push(scan(first.clone()));
-            for handle in spawned {
-                results.push(
-                    handle
-                        .join()
-                        .map_err(|_| Error::Corrupt("partitioned search panicked".to_string()))?,
-                );
-            }
-            results.into_iter().collect()
-        })
+        in_parallel(ranges, scan)
     }
 
     /// Checkpoints that let a scan starting at `start` skip decoding.

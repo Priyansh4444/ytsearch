@@ -5,6 +5,7 @@ mod accelerators;
 mod common_words;
 mod compact_recovery;
 mod format_invariants;
+mod moment_spans;
 mod partitioned_scan;
 mod posting_skips;
 mod quoted_conjunction;

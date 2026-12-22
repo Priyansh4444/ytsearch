@@ -13459,7 +13459,7 @@
             "source": "fn open_with_validation(index_path: &Path, validation: ManifestValidation) -> Result<Self> {"
           }
         ],
-        "message": "this function has too many lines (133/100)",
+        "message": "this function has too many lines (132/100)",
         "rule": "clippy::too_many_lines"
       },
       "count": 2
