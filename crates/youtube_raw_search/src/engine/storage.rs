@@ -333,25 +333,6 @@ impl DocumentTable {
         )
     }
 
-    /// Starts loading `id`'s search fields into cache without waiting for
-    /// them. Scans that know their next documents call this a few documents
-    /// ahead, since each record read is otherwise a cache miss.
-    #[inline]
-    pub(super) fn prefetch_search_document(&self, id: u32) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: SSE is part of the x86-64 baseline, and a prefetch never
-        // dereferences or faults, even for an address outside the mapping.
-        unsafe {
-            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                self.file
-                    .bytes()
-                    .as_ptr()
-                    .wrapping_add(METADATA_PREFIX_BYTES + id as usize * DOCUMENT_RECORD_BYTES + 12)
-                    .cast(),
-            );
-        }
-    }
-
     #[inline]
     pub(super) fn search_document(&self, id: u32) -> Result<SearchDocumentRecord> {
         if id as usize >= self.documents {
@@ -414,12 +395,10 @@ impl RawSearchEngine {
                 "newly built index does not use schema version 7 or 9".to_string(),
             ));
         }
-        {
-            // Builder-verified opens still check the complete file list and all
-            // byte lengths. Only the redundant content reads and BLAKE3 work
-            // are skipped.
-            validate_manifest_files(index_path, &manifest, validation)?;
-        }
+        // Builder-verified opens still check the complete file list and all
+        // byte lengths. Only the redundant content reads and BLAKE3 work
+        // are skipped.
+        validate_manifest_files(index_path, &manifest, validation)?;
         let metadata_started = std::time::Instant::now();
         tracing::info!(
             schema_version = manifest.schema_version,
@@ -532,6 +511,7 @@ impl RawSearchEngine {
                 documents,
                 metadata,
                 partition: std::sync::OnceLock::new(),
+                moment_spans: std::sync::OnceLock::new(),
                 skips: skips::SkipDirectory::default(),
                 index_bytes: directory_size(index_path)?,
             }),
