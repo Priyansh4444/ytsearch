@@ -552,6 +552,12 @@ remember_queue_retry() {
   mv "$tmp_state" "$QUEUE_RETRY_STATE_FILE"
 }
 
+# True when an earlier pass already attempted this request.
+queue_request_is_retry() {
+  [ -f "$QUEUE_RETRY_STATE_FILE" ] \
+    && awk -F '\t' -v id="$1" '$1 == id { found = 1 } END { exit !found }' "$QUEUE_RETRY_STATE_FILE"
+}
+
 forget_queue_retry() {
   request_id="$1"
   [ -f "$QUEUE_RETRY_STATE_FILE" ] || return 0
@@ -1136,11 +1142,14 @@ process_queue_once() {
     # Upload notifications (`upload-` IDs from the API's WebSub callback) are
     # routine: their writes are durable once indexed, so the request is acked
     # at once and the generation is rebuilt with the next routine publication
-    # instead of once per upload.
-    case "$request_id" in
-      upload-*) request_publication=routine ;;
-      *) request_publication=urgent ;;
-    esac
+    # instead of once per upload. So are retries: a request with one video that
+    # never transcribes comes back every few hours, and each rebuild takes about
+    # an hour. A publication its first attempt still owes keeps its urgent marker.
+    request_publication=urgent
+    case "$request_id" in upload-*) request_publication=routine ;; esac
+    if queue_request_is_retry "$request_id"; then
+      request_publication=routine
+    fi
     if ! mark_raw_publication_pending "$request_publication"; then
       failed=$((failed + 1))
       unresolved=$((unresolved + 1))

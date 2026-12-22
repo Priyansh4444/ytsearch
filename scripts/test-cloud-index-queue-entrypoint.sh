@@ -285,6 +285,31 @@ if grep -F "acked request=" "$test_dir/ack.out" >/dev/null; then
   exit 1
 fi
 
+# The first attempt publishes promptly even with a retryable gap; its retries
+# wait for the routine window instead of rebuilding the generation each time.
+: > "$QUEUE_RETRY_STATE_FILE"
+: > "$publication_log"
+rm -f "$RAW_PENDING_PUBLICATION_FILE"
+publish_raw_generation() { printf 'publish\n' >> "$publication_log"; }
+index_youtuber_for_queue_target() { return 75; }
+for attempt in first second third; do
+  if process_queue_once > "$test_dir/gap-$attempt.out" 2>&1; then
+    echo "a retained gap must fail the pass" >&2
+    exit 1
+  fi
+  [ "$(wc -l < "$publication_log" | tr -d ' ')" -eq 1 ] || {
+    echo "only a request's first attempt may publish promptly ($attempt)" >&2
+    exit 1
+  }
+done
+grep -q ' routine$' "$RAW_PENDING_PUBLICATION_FILE" || {
+  echo "a retried request must leave a routine publication marker" >&2
+  exit 1
+}
+rm -f "$RAW_PENDING_PUBLICATION_FILE"
+: > "$QUEUE_RETRY_STATE_FILE"
+index_youtuber_for_queue_target() { return 0; }
+
 : > "$status_log"
 : > "$publication_log"
 publish_raw_generation() {
