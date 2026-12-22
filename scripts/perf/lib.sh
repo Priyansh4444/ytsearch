@@ -23,9 +23,14 @@ perf_index() {
 
 # CPUs with the highest maximum frequency (the P-cores on a hybrid CPU).
 # Pinning both sides of a comparison to these removes P/E-core migration,
-# the largest source of noise on a laptop.
+# the largest source of noise on a laptop. PERF_CPUS overrides the choice, so
+# a comparison can stay off cores that other work needs.
 perf_fast_cpus() {
   local cpus
+  if [ -n "${PERF_CPUS:-}" ]; then
+    printf '%s\n' "$PERF_CPUS"
+    return
+  fi
   cpus=$(lscpu -e=CPU,MAXMHZ 2>/dev/null | awk '
     NR > 1 && $2 ~ /^[0-9.]+$/ { mhz[$1] = $2 + 0; if ($2 + 0 > top) top = $2 + 0 }
     END { sep = ""; for (c in mhz) if (mhz[c] == top) { printf "%s%s", sep, c; sep = "," } print "" }')
