@@ -2,6 +2,7 @@ import { onSettled } from "solid-js";
 import { initializeAnalytics } from "./analytics";
 import { fetchSearchAvailability, indexStatus } from "./api";
 import type { IndexedChannel, SearchAvailability } from "./types";
+import { announceVisits } from "./visits";
 
 type AppLifecycleOptions = {
   availability: () => SearchAvailability;
@@ -76,6 +77,7 @@ export function useAppLifecycle(options: AppLifecycleOptions): void {
 
     refreshAvailability();
     checkStatus();
+    announceVisits(controller.signal);
     document.addEventListener("visibilitychange", refreshVisiblePage);
     const statusInterval = window.setInterval(checkStatus, 15_000);
     const availabilityInterval = window.setInterval(refreshAvailability, 60_000);

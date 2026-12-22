@@ -3,6 +3,7 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -19,6 +20,9 @@ use std::{
     time::Instant,
 };
 use tokio::sync::Semaphore;
+
+mod activity;
+use activity::Activity;
 
 const TRANSCRIPT_COLLECTION: &str = "youtube_transcript_chunks";
 const CHANNEL_COLLECTION: &str = "youtube_youtubers";
@@ -94,6 +98,7 @@ struct AppState {
     api_key: Option<Arc<str>>,
     cache: Arc<Mutex<SearchCache>>,
     search_permits: Arc<Semaphore>,
+    activity: Activity,
 }
 
 #[derive(Default)]
@@ -136,14 +141,18 @@ struct MetricsResponse {
 pub async fn serve(config: ServerConfig, backend: Arc<dyn SearchBackend>) -> std::io::Result<()> {
     let bind = config.bind;
     let backend_name = backend.name();
-    let app = router(&config, backend);
+    let app = router(&config, backend, Router::new());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(bind = %bind, backend = backend_name, "search experiment ready");
     serve_router(listener, app).await
 }
 
-pub fn router(config: &ServerConfig, backend: Arc<dyn SearchBackend>) -> Router {
+/// The search routes plus `extra`. Requests to either count as work in the
+/// `idle_seconds` that `/health` reports.
+pub fn router(config: &ServerConfig, backend: Arc<dyn SearchBackend>, extra: Router) -> Router {
+    let activity = Activity::new(Instant::now());
     let state = AppState {
+        activity: activity.clone(),
         backend,
         metrics: Arc::new(Metrics::default()),
         started: Instant::now(),
@@ -162,6 +171,8 @@ pub fn router(config: &ServerConfig, backend: Arc<dyn SearchBackend>) -> Router 
         );
     }
     app.with_state(state)
+        .merge(extra)
+        .layer(middleware::from_fn_with_state(activity, activity::track))
 }
 
 pub async fn serve_router(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
@@ -175,6 +186,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "ok": true,
         "backend": state.backend.name(),
         "documents": state.backend.documents(),
+        "idle_seconds": state.activity.idle(Instant::now()).as_secs(),
     }))
 }
 
@@ -468,6 +480,7 @@ mod tests {
             api_key: None,
             cache: Arc::new(Mutex::new(SearchCache::default())),
             search_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_SEARCHES)),
+            activity: Activity::new(Instant::now()),
         }
     }
 

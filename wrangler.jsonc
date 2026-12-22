@@ -28,6 +28,10 @@
     "RAW_SEARCH_HEALTH_URL": "https://ytsearch-raw-production.fly.dev/health",
     "SEARCH_SCHEDULE_MODE": "always_on",
   },
+  "durable_objects": {
+    "bindings": [{ "name": "READER_LEASE", "class_name": "ReaderLease" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ReaderLease"] }],
   "queues": {
     "producers": [{ "binding": "INDEX_WAKE_QUEUE", "queue": "ytsearch-indexer-wake" }],
     "consumers": [

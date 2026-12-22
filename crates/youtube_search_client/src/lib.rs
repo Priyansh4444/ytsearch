@@ -4,13 +4,15 @@ use std::{fmt, time::Duration};
 use thiserror::Error;
 pub use youtube_index_store::ChannelDocument;
 
+mod waking;
+pub use waking::{CONNECT_TIMEOUT, WakingHost, send_when_awake};
+
 pub const DEFAULT_COLLECTION: &str = "youtube_transcript_chunks";
 const CHANNEL_COLLECTION: &str = "youtube_youtubers";
 // This client serves public searches, which finish in well under a second;
 // a stuck reader should fail fast (the frontend retries) rather than hold the
 // visitor for a minute.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextSearchQuery {
@@ -147,6 +149,7 @@ impl SearchClient {
         let http = Client::builder()
             .timeout(HTTP_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
+            .dns_resolver(WakingHost::default())
             .build()?;
         validate_base_url(&config.base_url)?;
         if config.api_key.is_empty() {
@@ -202,12 +205,12 @@ impl SearchClient {
     }
 
     async fn get_json(&self, url: Url) -> Result<Value, SearchError> {
-        let response = self
-            .http
-            .get(url)
-            .header("x-raw-search-key", &self.api_key)
-            .send()
-            .await?;
+        let response = send_when_awake(|| {
+            self.http
+                .get(url.clone())
+                .header("x-raw-search-key", &self.api_key)
+        })
+        .await?;
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {

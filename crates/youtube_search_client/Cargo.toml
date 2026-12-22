@@ -8,6 +8,7 @@ publish = false
 reqwest = { workspace = true, features = ["query"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "time"] }
 youtube_index_store = { path = "../youtube_index_store" }
 
 [dev-dependencies]

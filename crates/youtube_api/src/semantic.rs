@@ -63,6 +63,8 @@ impl Client {
         }
         let http = reqwest::Client::builder()
             .timeout(SERVICE_TIMEOUT)
+            .connect_timeout(youtube_search_client::CONNECT_TIMEOUT)
+            .dns_resolver(WakingHost::default())
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -76,11 +78,8 @@ impl Client {
     ) -> Result<Vec<SearchHit>, ApiError> {
         let creator = non_empty(params.youtuber.as_deref()).map(canonical_creator);
         let video_id = non_empty(params.video_id.as_deref());
-        let mut response = self
-            .http
-            .post(self.url.clone())
-            .json(&json!({"q":query,"filter":{"creator":creator,"video_id":video_id},"limit":100}))
-            .send()
+        let body = json!({"q":query,"filter":{"creator":creator,"video_id":video_id},"limit":100});
+        let mut response = send_when_awake(|| self.http.post(self.url.clone()).json(&body))
             .await
             .map_err(|_| ApiError::SemanticUnavailable)?;
         if response.status() == StatusCode::BAD_REQUEST {

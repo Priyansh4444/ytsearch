@@ -464,19 +464,17 @@ async fn blocked_admin_read_keeps_health_responsive() {
         raw_route: true,
         max_concurrent_searches: 1,
     };
-    let app = youtube_search_service::router(&config, backend)
-        .merge(router(state))
-        .layer(from_fn(
-            move |request: axum::extract::Request, next: Next| {
-                let entered = Arc::clone(&entered_by_route);
-                async move {
-                    if request.uri().path() == "/admin/readiness" {
-                        entered.notify_one();
-                    }
-                    next.run(request).await
+    let app = youtube_search_service::router(&config, backend, router(state)).layer(from_fn(
+        move |request: axum::extract::Request, next: Next| {
+            let entered = Arc::clone(&entered_by_route);
+            async move {
+                if request.uri().path() == "/admin/readiness" {
+                    entered.notify_one();
                 }
-            },
-        ));
+                next.run(request).await
+            }
+        },
+    ));
     let listener = tokio::net::TcpListener::bind(config.bind).await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

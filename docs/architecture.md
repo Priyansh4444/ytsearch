@@ -66,7 +66,8 @@ generation.
 - `src/search-resource.ts` represents idle, loading, success, and error as one
   discriminated state, preventing contradictory UI flags.
 - `src/components/` owns presentation and local interaction.
-- `worker/` owns same-origin proxying, queue wakeups, and scheduled Fly control;
+- `worker/` owns same-origin proxying, queue wakeups, and scheduled Fly control,
+  including [when the reader sleeps](operations/reader-sleep.md);
   this server-side boundary uses Effect v4 for typed asynchronous workflows.
 
 Solid 2 batches updates through the end of an event. The frontend uses

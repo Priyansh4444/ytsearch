@@ -98,6 +98,7 @@ test ! -e "$test_dir/non-auth-cookie.ok"
 
 CLOUD_INDEX_QUEUE_LIBRARY_ONLY=1
 INDEX_QUEUE_API_BASE_URL="https://queue.invalid"
+RAW_BACKEND_CHECKED=1
 YTSEARCH_INDEX_QUEUE_TOKEN="test-token"
 TRANSCRIPT_CACHE_DIR="$test_dir/cache"
 QUEUE_RETRY_STATE_FILE="$test_dir/retries.tsv"
@@ -487,4 +488,37 @@ grep -Fq "chown ytsearch:ytsearch $test_dir/volume/indexer-home/yt-dlp-cookies.t
 for directory in transcript-cache work; do
   grep -Fq "$test_dir/volume/$directory" "$test_dir/privilege.log"
 done
+
+# The reader may be asleep. Only real work wakes it, and it is asked for again
+# until it answers; without a wake URL the first failure is final.
+reader_log="$test_dir/reader.log"
+cat > "$test_dir/bin/ytsearch" <<'SH'
+#!/usr/bin/env sh
+echo "$1" >> "$READER_LOG"
+[ "$(grep -c init-backend "$READER_LOG")" -ge "$READER_ANSWERS_AT" ]
+SH
+reader_calls() {
+  : > "$reader_log"
+  (
+    PATH="$test_dir/bin:$PATH" READER_LOG="$reader_log" READER_ANSWERS_AT="$1" READER_WAKE_URL="$2"
+    export READER_LOG READER_ANSWERS_AT
+    READER_WAKE_ATTEMPTS=3 READER_WAKE_PAUSE_SECONDS=0 RAW_BACKEND_CHECKED=0 INDEXER_RUN_AS=
+    wake_raw_reader() { echo wake >> "$reader_log"; return 1; }
+    pull_queue_tsv() { printf '%s' "$waiting"; }
+    set_queue_status() { return 1; }
+    set_index_activity() { :; }
+    log_queue_event() { :; }
+    process_queue_once || :
+    process_queue_once || :
+    echo survived >> "$reader_log"
+  ) >/dev/null 2>&1 || :
+  tr '\n' ' ' < "$reader_log"
+}
+waiting=""
+test "$(reader_calls 1 https://site.invalid)" = "survived "
+waiting="$(printf 'request-1\t@creator\traw\traw\n ')"
+test "$(reader_calls 1 https://site.invalid)" = "wake init-backend survived "
+test "$(reader_calls 3 https://site.invalid)" = "wake init-backend wake init-backend wake init-backend survived "
+test "$(reader_calls 4 https://site.invalid)" = "wake init-backend wake init-backend wake init-backend "
+test "$(reader_calls 2 "")" = "init-backend "
 echo "cloud queue transport and retry behavior passed"

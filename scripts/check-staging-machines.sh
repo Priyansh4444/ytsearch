@@ -50,7 +50,8 @@ else
   schedule_mode=unknown
   availability_ok=false
 fi
-raw_expected_state=started
+# Suspended is healthy too: the Worker wakes the reader for the next visitor.
+raw_expected_state=started,suspended
 if [[ "$schedule_mode" == enforce && "$pacific_hhmm" < 1145 ]]; then
   raw_expected_state=stopped
 fi
