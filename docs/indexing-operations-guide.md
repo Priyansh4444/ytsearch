@@ -142,7 +142,8 @@ worker runs. The next hourly wake indexes the creator, which also gives
 YouTube time to publish captions. The request is acked once its videos are
 written, and the generation is rebuilt with the next routine publication (at
 most every twelve hours) rather than once per upload. Uploads whose captions are
-not ready yet stay queued with the transcript cooldown. Daily gap repair and
+not ready yet stay queued with the transcript cooldown. Any request's retries
+publish the same way; only its first attempt rebuilds the generation at once. Daily gap repair and
 the three-day catalog pass remain the backstop for missed pushes.
 
 ## Fetch failures
