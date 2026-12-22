@@ -198,6 +198,7 @@ write_reconciled_config() {
       QUEUE_ONE_REQUEST_PER_PASS: "0",
       LIMIT: "1000",
       RAW_SEARCH_API_URL: $raw_url,
+      READER_WAKE_URL: "https://search.pronsh.dev/api/visits",
       YOUTUBE_API_KEY_FILE: "/run/secrets/youtube-api-key.txt",
       YT_DLP_COOKIES_FILE: "/run/secrets/yt-dlp-cookies.txt",
       CREDENTIAL_PREFLIGHT_MARKER: "/run/ytsearch-credential-preflight.ok",

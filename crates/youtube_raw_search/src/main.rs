@@ -120,8 +120,7 @@ async fn serve_mutable() -> Result<(), Box<dyn std::error::Error>> {
         raw_route: true,
         max_concurrent_searches: max_concurrent_searches()?,
     };
-    let app = youtube_search_service::router(&search_config, search_backend)
-        .merge(admin_router(admin.clone()));
+    let app = youtube_search_service::router(&search_config, search_backend, admin_router(admin));
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, active_sequence, "mutable raw search ready");
     youtube_search_service::serve_router(listener, app).await?;

@@ -145,8 +145,10 @@ The frontend release script checks the bundle and Worker budgets after building
 with the production feature flags, before uploading anything.
 
 Production uses `always_on`: a five-minute reconciler restarts a stopped
-reader, and availability promises 24/7 service. `observe` only reports health;
-`enforce` is the optional Pacific-window policy.
+reader, and availability promises 24/7 service. `on_demand` makes the same promise
+and suspends the reader while nobody uses it; see
+[Reader sleep](operations/reader-sleep.md) before you turn it on. `observe` only
+reports health; `enforce` is the optional Pacific-window policy.
 
 ## Cutover gates
 

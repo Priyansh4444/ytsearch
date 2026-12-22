@@ -48,7 +48,9 @@ phase. Scheduled maintenance emits `daily_update_started`,
 In production (`always_on`) the Worker's five-minute reconciler emits
 `raw_search_always_on_reconciled`. The optional schedule modes emit
 `raw_search_schedule_*` events; observation mode must not mutate Fly state, and
-enforcement mode must stop the indexer before Raw.
+enforcement mode must stop the indexer before Raw. In `on_demand` mode the reader
+lease emits `reader_woken` (with `wake_ms`), `reader_suspended`,
+`reader_suspend_failed` and `reader_lease_failed`.
 
 ## Search telemetry
 

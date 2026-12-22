@@ -12,17 +12,23 @@ import {
   type FlyMachine,
   flyMachineStateEffect,
   flyMachinesEffect,
+  isStopped,
   startFlyMachineEffect,
   stopFlyMachineEffect,
   type FlyMachineState,
 } from "./fly-machine";
+import { logEvent, safeError } from "./log";
+import type { ReaderLease } from "./reader-lease";
 import {
+  readerOnDemand,
   scheduleEnforced,
   searchAlwaysOn,
   scheduledOfflineResponse,
   searchAvailabilityEffect,
   rawSearchHealthyEffect,
 } from "./search-availability";
+
+export { ReaderLease } from "./reader-lease";
 
 type WorkerEnvironment = Env & {
   DASHBOARD_APPROVAL_PASSKEY?: string;
@@ -40,6 +46,9 @@ const QUEUE_INDEXER_ROLE = "queue-indexer";
 // key and TTL instead of one per visitor. Browsers still get `no-store`.
 // The API's per-IP limit, for clients that pace themselves from response headers.
 const SEARCH_RATE_LIMIT_POLICY = '"search";q=120;w=60';
+
+/** API routes the reader answers, so a request for one must find it awake. */
+const READER_ROUTE = /^\/api\/(?:search|videos\/[^/]+\/transcript)$/;
 
 const EDGE_CACHE_SECONDS: Readonly<Record<string, number>> = {
   "/api/search": 60,
@@ -76,13 +85,20 @@ function fetchEffect(
     const isApiRequest = url.pathname === "/api" || url.pathname.startsWith("/api/");
 
     if (!isApiRequest) {
+      if (opensPage(request)) wakeReader(env, ctx);
       return yield* fromPromise(() =>
         pageResponse(request, url, env, (path, signal) => {
+          wakeReader(env, ctx);
           const lookup = new Request(new URL(path, env.API_BASE_URL), { signal });
           stampClientIp(lookup, request, (env as Env & { API_PROXY_KEY?: string }).API_PROXY_KEY);
           return fetch(lookup);
         }),
       );
+    }
+    // Somebody returned to a page that was already open.
+    if (url.pathname === "/api/visits" && request.method === "POST") {
+      wakeReader(env, ctx);
+      return new Response(null, { status: 204 });
     }
     // Old links and agents keep working after a creator renames their channel.
     const creator = url.searchParams.get("youtuber");
@@ -104,7 +120,7 @@ function fetchEffect(
         dashboardApprovalRequest(new Request(url, request), env),
       );
       if (mapped instanceof Response) return mapped;
-      const response = yield* apiResponseEffect(mapped, new URL(mapped.url), env);
+      const response = yield* apiResponseEffect(mapped, new URL(mapped.url), env, ctx);
       return withBrowserNoStore(response);
     }
 
@@ -114,7 +130,8 @@ function fetchEffect(
       const cached = yield* fromPromise(() => caches.default.match(edgeKey));
       if (cached) return withBrowserNoStore(new Response(cached.body, cached));
     }
-    const response = yield* apiResponseEffect(request, url, env);
+    if (READER_ROUTE.test(url.pathname)) wakeReader(env, ctx);
+    const response = yield* apiResponseEffect(request, url, env, ctx);
     if (url.pathname === "/api/search")
       response.headers.set("RateLimit-Policy", SEARCH_RATE_LIMIT_POLICY);
     if (edgeKey && edgeSeconds && response.status === 200) {
@@ -126,10 +143,15 @@ function fetchEffect(
   });
 }
 
-function apiResponseEffect(request: Request, url: URL, env: Env): Effect.Effect<Response, Error> {
+function apiResponseEffect(
+  request: Request,
+  url: URL,
+  env: Env,
+  ctx: ExecutionContext,
+): Effect.Effect<Response, Error> {
   return Effect.gen(function* () {
     if (request.method === "GET" && url.pathname === "/api/availability") {
-      const current = yield* searchAvailabilityEffect(env);
+      const current = yield* searchAvailabilityEffect(env, new Date(), readerHealthyEffect(env));
       return Response.json(current, { headers: { "Cache-Control": "no-store" } });
     }
 
@@ -147,12 +169,58 @@ function apiResponseEffect(request: Request, url: URL, env: Env): Effect.Effect<
     const upstreamResponse = yield* fromPromise(() =>
       fetch(upstreamRequest, dynamicSearch ? { cache: "no-store" } : undefined),
     );
+    // The API waited for the reader and gave up: the lease may be wrong about it.
+    if (upstreamResponse.status === 502 || upstreamResponse.status === 504)
+      inBackground(ctx, readerLease(env)?.settle());
     if (shouldWakeIndexer(request.method, url.pathname, upstreamResponse.ok)) {
       yield* fromPromise(() => env.INDEX_WAKE_QUEUE.send({ reason: "index-request" }));
     }
     const response = yield* fromPromise(() => errorForAgents(upstreamResponse));
     return dynamicSearch ? withBrowserNoStore(response) : response;
   });
+}
+
+function readerLease(env: Env): DurableObjectStub<ReaderLease> | undefined {
+  // Created beside the Worker and Fly's sjc region, whoever visits first.
+  return readerOnDemand(env)
+    ? env.READER_LEASE.getByName("reader", { locationHint: "wnam" })
+    : undefined;
+}
+
+// Never awaited: an awake reader must not cost a search anything, and the API
+// waits for one that is still resuming.
+function wakeReader(env: Env, ctx: ExecutionContext): void {
+  inBackground(ctx, readerLease(env)?.wake());
+}
+
+function inBackground(ctx: ExecutionContext, work: PromiseLike<void> | undefined): void {
+  if (!work) return;
+  const logged = async () => {
+    try {
+      await work;
+    } catch (error) {
+      logEvent("reader_lease_failed", { error: safeError(error) });
+    }
+  };
+  ctx.waitUntil(logged());
+}
+
+function readerHealthyEffect(env: Env): Effect.Effect<boolean> {
+  const lease = readerLease(env);
+  const probe = rawSearchHealthyEffect(env);
+  if (!lease) return probe;
+  return fromPromise(() => lease.resting()).pipe(
+    Effect.catch(() => Effect.succeed(false)),
+    Effect.flatMap((resting) => (resting ? Effect.succeed(true) : probe)),
+  );
+}
+
+/** A person navigating, as opposed to a prefetch, an asset or a script. */
+function opensPage(request: Request): boolean {
+  return (
+    request.headers.get("Sec-Fetch-Dest") === "document" &&
+    !request.headers.get("Sec-Purpose")?.includes("prefetch")
+  );
 }
 
 function withBrowserNoStore(response: Response): Response {
@@ -245,7 +313,7 @@ function startIndexerEffect(env: Env): Effect.Effect<void, Error> {
       return yield* Effect.fail(new Error("No Raw queue indexer Machine is configured"));
     const state = machine.state ?? "unknown";
     if (state === "started" || state === "starting") return;
-    if (!isStopped(state))
+    if (!isStopped(machine))
       return yield* Effect.fail(new Error(`Queue indexer cannot start from state: ${state}`));
     yield* startFlyMachineEffect(env, env.FLY_APP_NAME, machine.id);
     yield* Effect.sync(() => logEvent("indexer_woken", { machine_id: machine.id }));
@@ -259,6 +327,11 @@ function retryDelaySeconds(attempts: number): number {
 function reconcileSearchMachineEffect(env: Env, now: Date): Effect.Effect<void> {
   const schedule = evaluateSearchSchedule(now);
   return Effect.gen(function* () {
+    const lease = readerLease(env);
+    if (lease) {
+      yield* fromPromise(() => lease.settle());
+      return;
+    }
     const state = yield* flyMachineStateEffect(
       env,
       env.FLY_RAW_SEARCH_APP_NAME,
@@ -319,7 +392,7 @@ function reconcileSearchMachineEffect(env: Env, now: Date): Effect.Effect<void> 
       );
       return;
     }
-    if (indexer && !isStopped(indexerState)) {
+    if (indexer && !isStopped(indexer)) {
       yield* Effect.sync(() =>
         logEvent("raw_search_schedule_stop_deferred_indexer", {
           schedule_phase: schedule.phase,
@@ -367,10 +440,6 @@ function queueIndexerMachineEffect(env: Env): Effect.Effect<FlyMachine | undefin
   });
 }
 
-function isStopped(state: FlyMachineState): boolean {
-  return state === "stopped" || state === "suspended" || state === "destroyed";
-}
-
 function ensureSearchMachineStartedEffect(
   env: Env,
   state: FlyMachineState,
@@ -403,16 +472,6 @@ function fromPromise<A>(operation: () => PromiseLike<A>): Effect.Effect<A, Error
     try: operation,
     catch: asError,
   });
-}
-
-function logEvent(event: string, fields: Record<string, unknown>): void {
-  // eslint-disable-next-line no-console -- Workers structured operational event.
-  console.log(JSON.stringify({ event, ...fields }));
-}
-
-function safeError(error: unknown): string {
-  if (!(error instanceof Error)) return "unknown lifecycle error";
-  return error.message.replaceAll(/(Bearer|token|key)\s+[^\s]+/gi, "$1 [redacted]");
 }
 
 function asError(error: unknown): Error {

@@ -85,6 +85,36 @@ export const startFlyMachineEffect = (
     "Fly machine start",
   ).pipe(Effect.asVoid);
 
+/** Freezes a Machine with its memory; the next start resumes it. */
+export const suspendFlyMachineEffect = (
+  env: FlyEnvironment,
+  appName: string,
+  machineId: string,
+): Effect.Effect<void, FlyApiError> =>
+  flyFetchEffect(
+    `${machineUrl(env, appName, machineId)}/suspend`,
+    { method: "POST", headers: flyHeaders(env) },
+    "Fly machine suspend",
+  ).pipe(Effect.asVoid);
+
+/** Succeeds once the Machine is in `state`, and fails after `seconds` (1 to 60). */
+export const waitForFlyMachineEffect = (
+  env: FlyEnvironment,
+  appName: string,
+  machineId: string,
+  state: "started" | "suspended",
+  seconds: number,
+): Effect.Effect<void, FlyApiError> =>
+  flyFetchEffect(
+    `${machineUrl(env, appName, machineId)}/wait?state=${state}&timeout=${seconds}`,
+    { headers: flyHeaders(env) },
+    "Fly machine wait",
+  ).pipe(Effect.asVoid);
+
+export function isStopped({ state }: FlyMachine): boolean {
+  return state === "stopped" || state === "suspended" || state === "destroyed";
+}
+
 export const stopFlyMachineEffect = (
   env: FlyEnvironment,
   appName: string,

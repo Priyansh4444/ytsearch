@@ -1,5 +1,6 @@
 mod axiom;
 mod channel_images;
+mod creator_list;
 mod hybrid;
 mod index_queue;
 mod rate_limit;
@@ -16,8 +17,9 @@ use axum::{
     routing::{delete, get, post},
 };
 use channel_images::{
-    ChannelImageCache, is_allowed_youtube_image_url, is_valid_channel_id, resized_youtube_image_url,
+    is_allowed_youtube_image_url, is_valid_channel_id, resized_youtube_image_url,
 };
+use creator_list::CreatorList;
 use index_queue::{IndexActivity, IndexQueue, IndexQueueItem, new_index_request_id};
 use rate_limit::RateLimiter;
 use serde::{Deserialize, Serialize};
@@ -41,7 +43,7 @@ use tower_http::{
 use websub::WebSubConfig;
 use youtube_search_client::{
     ChannelDocument, DEFAULT_COLLECTION, SearchClient, SearchClientConfig, SearchError,
-    TextSearchQuery,
+    TextSearchQuery, WakingHost, send_when_awake,
 };
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
@@ -80,7 +82,7 @@ struct AppState {
     index_request_rate_limit_per_minute: usize,
     index_queue: IndexQueue,
     image_http: reqwest::Client,
-    channel_images: ChannelImageCache,
+    creators: CreatorList,
     websub: Option<WebSubConfig>,
 }
 
@@ -129,8 +131,8 @@ struct TranscriptResponse {
 }
 
 #[derive(Debug, Serialize)]
-struct YoutubersResponse {
-    channels: Vec<ChannelDocument>,
+struct YoutubersResponse<'a> {
+    channels: &'a [ChannelDocument],
 }
 
 #[derive(Debug, Deserialize)]
@@ -420,7 +422,7 @@ async fn main() -> Result<(), ApiError> {
             }))
             .build()
             .map_err(|error| ApiError::ChannelImage(format!("client setup failed: {error}")))?,
-        channel_images: ChannelImageCache::default(),
+        creators: CreatorList::default(),
         websub: WebSubConfig::from_env(),
     });
     let app = Router::new()
@@ -519,23 +521,12 @@ async fn health() -> Response {
 }
 
 async fn youtubers_handler(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let mut channels = state
-        .search
-        .list_youtubers()
-        .await?
-        .into_iter()
-        .filter(is_searchable_channel)
-        .collect::<Vec<_>>();
-    channels.sort_by(|left, right| {
-        right
-            .indexed_video_count
-            .cmp(&left.indexed_video_count)
-            .then_with(|| left.handle.cmp(&right.handle))
-    });
-    state.channel_images.replace(&channels).await;
+    let channels = state.creators.get(&state.search).await?;
     Ok(cache_response(
         CACHE_YOUTUBERS,
-        Json(YoutubersResponse { channels }),
+        Json(YoutubersResponse {
+            channels: &channels,
+        }),
     ))
 }
 
@@ -550,7 +541,8 @@ async fn channel_image_handler(
     }
 
     let avatar_url = state
-        .channel_images
+        .creators
+        .images
         .get_or_refresh(&channel_id, &state.search)
         .await?;
     let avatar_url = resized_youtube_image_url(&avatar_url, 96);
@@ -1262,10 +1254,6 @@ fn is_valid_index_request_status(status: &str) -> bool {
         status,
         "pending" | "queued" | "running" | "failed" | "rejected"
     )
-}
-
-fn is_searchable_channel(channel: &ChannelDocument) -> bool {
-    channel.indexed_video_count > 0 && channel.indexed_chunk_count > 0
 }
 
 /// `raw` is the only backend. Blank entries are ignored, but at least one

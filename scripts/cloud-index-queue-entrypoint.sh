@@ -36,6 +36,10 @@ DAILY_UPDATE_INITIAL_DELAY_SECONDS="${DAILY_UPDATE_INITIAL_DELAY_SECONDS:-86400}
 EXISTING_TAIL="${EXISTING_TAIL:-0}"
 ACK_FAILED_REQUESTS="${ACK_FAILED_REQUESTS:-0}"
 IDLE_EXIT_AFTER_SECONDS="${IDLE_EXIT_AFTER_SECONDS:-0}"
+# Posting here wakes a sleeping reader, as opening the site does.
+READER_WAKE_URL="${READER_WAKE_URL:-}"
+READER_WAKE_ATTEMPTS="${READER_WAKE_ATTEMPTS:-6}"
+READER_WAKE_PAUSE_SECONDS="${READER_WAKE_PAUSE_SECONDS:-5}"
 IDLE_GAP_FILL_ENABLED="${IDLE_GAP_FILL_ENABLED:-0}"
 IDLE_GAP_FILL_STATE_FILE="${IDLE_GAP_FILL_STATE_FILE:-/data/idle-gap-fill.cursor}"
 IDLE_GAP_FILL_MAX_PASSES="${IDLE_GAP_FILL_MAX_PASSES:-1}"
@@ -287,11 +291,41 @@ validate_backend_scope() {
   fi
 }
 
-validate_raw_backend() {
-  if ! run_indexer ytsearch init-backend --backend raw --collection "$COLLECTION"; then
-    echo "cloud-queue-indexer: Raw reader compatibility preflight failed" >&2
-    exit 1
-  fi
+# Runs before the first real work, not at startup: most hourly wakes find
+# nothing to do and must not wake the reader. Once is enough, because the reader
+# stays up while this Machine runs. Call it in the main shell, so that exit
+# ends the process.
+require_raw_backend() {
+  [ "${RAW_BACKEND_CHECKED:-0}" = 0 ] || return 0
+  # Without a wake URL the reader never sleeps, so one failure is final. With one,
+  # Fly restores a resumed Machine's private name after 2 to 10 seconds.
+  attempts_left=1
+  [ -z "$READER_WAKE_URL" ] || attempts_left="$READER_WAKE_ATTEMPTS"
+  while :; do
+    [ -z "$READER_WAKE_URL" ] || wake_raw_reader \
+      || echo "cloud-queue-indexer: could not ask for the Raw reader; it may be awake" >&2
+    ! run_indexer ytsearch init-backend --backend raw --collection "$COLLECTION" || break
+    attempts_left=$((attempts_left - 1))
+    if [ "$attempts_left" -le 0 ]; then
+      echo "cloud-queue-indexer: Raw reader compatibility preflight failed" >&2
+      exit 1
+    fi
+    sleep "$READER_WAKE_PAUSE_SECONDS"
+  done
+  RAW_BACKEND_CHECKED=1
+}
+
+wake_raw_reader() {
+  python3 - "$READER_WAKE_URL" <<'PY'
+import sys
+import urllib.request
+
+request = urllib.request.Request(
+    sys.argv[1], method="POST", headers={"User-Agent": "ytsearch-indexer"}
+)
+with urllib.request.urlopen(request, timeout=10):
+    pass
+PY
 }
 
 log_queue_event() {
@@ -747,6 +781,7 @@ index_youtuber_for_queue_target() {
 }
 
 publish_raw_generation() {
+  require_raw_backend
   echo "cloud-queue-indexer: publishing one coalesced Raw generation"
   run_indexer ytsearch publish --backend raw --collection "$COLLECTION"
 }
@@ -1009,6 +1044,7 @@ process_idle_gap_once() {
 }
 
 process_idle_gap_batch() {
+  require_raw_backend
   maximum_passes="$1"
   IDLE_GAP_HAD_WORK=0
   IDLE_GAP_BATCH_PASSES=0
@@ -1064,7 +1100,7 @@ if [ "${CLOUD_INDEX_QUEUE_LIBRARY_ONLY:-0}" != "1" ]; then
   fi
   rm -f "$CREDENTIAL_PREFLIGHT_MARKER"
   validate_backend_scope
-  validate_raw_backend
+  [ "${CLOUD_INDEX_QUEUE_PREFLIGHT_ONLY:-0}" != "1" ] || require_raw_backend
   validate_file_credentials
   prepare_unprivileged_indexer
   validate_transcription
@@ -1118,6 +1154,7 @@ process_queue_once() {
     return 0
   fi
 
+  require_raw_backend
   queue_depth="$(wc -l < "$tmp_queue" | tr -d ' ')"
   log_queue_event info queue_poll "" "" "" "$BACKENDS" "depth=$queue_depth"
 
@@ -1268,6 +1305,7 @@ if [ "$QUEUE_LOOP" = "1" ]; then
       now="$(date +%s)"
       if [ "$now" -ge "$next_daily_update" ]; then
         DAILY_UPDATE_HAD_WORK=1
+        require_raw_backend
         echo "cloud-queue-indexer: running scheduled daily update before gap repair"
         log_queue_event info daily_update_started "" "" "" "$BACKENDS" "running"
         if index_daily_update_for_backends; then

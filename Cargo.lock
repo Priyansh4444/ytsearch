@@ -3001,6 +3001,7 @@ name = "youtube_search_service"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http-body",
  "serde",
  "serde_json",
  "tokio",
