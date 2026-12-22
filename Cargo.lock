@@ -3049,7 +3049,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "youtube_ingest",
  "youtube_ytdlp",
 ]

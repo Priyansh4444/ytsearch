@@ -85,6 +85,24 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Facts
 
+Measured 2026-12-22 on the Fly canary (shared-cpu-4x, 2 GiB, the 8.1M-document
+schema-9 index), 330 requests, three readers interleaved, all responses equal:
+CPU 0.72x, p50 10.8 to 7.1 ms, p90 41 to 22 ms, p99 unchanged at 54 ms (broad
+phrases such as `this is the end`); two copies of the baseline differed by 2%.
+The changes:
+
+- Broad totals count moments from one byte per document (`moments.rs`, 8 MB,
+  about 60 ms to plan) instead of a 24-byte record per match. Alone: CPU 0.90x.
+- A split pair such as `youknow` scores its shorter posting list and probes the
+  longer one at those documents, instead of scoring both lists in full.
+- Title probes find a video's targets by document range, without sorting them.
+- Field sorts select the page boundary instead of sorting every matched video.
+
+Fat LTO with one codegen unit gave nothing on top (CPU 0.903x against 0.896x),
+so the release profile stays as it is. Shared vCPUs throttle once their burst
+credit is spent, which inflated some queries 4x; interleave readers and compare
+ratios within one run, never times between runs.
+
 Measured 2026-12-18: a quoted query proves which term has the shortest match
 list, decodes that list, and probes the others at the surviving documents.
 Schema-9 checkpoints are used only when they are already resident and the
@@ -137,12 +155,7 @@ Measured 2026-10-01 to 2026-10-03:
   decoding), prefetching title targets in `decode_targeted_titles`, and
   prefetching both cache lines of a straddling record. Postings visit documents in
   ascending order with small gaps, which the hardware prefetcher already
-  follows. Software prefetch paid off only in the broad scan, whose bitset
-  order leaves irregular gaps.
-- The broad-scan loop is now bound by memory bandwidth, because exact broad totals
-  read every matched document's start time from `documents.meta` (24-byte
-  records). Further gains there need a format change, such as a compact
-  per-document start-time array, which is a schema decision.
+  follows.
 
 ## JavaScript
 
