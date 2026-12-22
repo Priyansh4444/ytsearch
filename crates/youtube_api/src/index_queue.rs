@@ -43,7 +43,7 @@ pub(crate) struct IndexActivity {
 /// Select actionable rows before applying the response limit.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum IndexQueueView {
+pub enum IndexQueueView {
     #[default]
     All,
     Pending,
