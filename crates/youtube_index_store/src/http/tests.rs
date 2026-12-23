@@ -154,12 +154,10 @@ fn empty_error_responses_preserve_the_http_status() {
     );
 }
 
-#[tokio::test]
-async fn prepare_outlasts_the_admin_timeout() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+/// A publication job as the reader reports it.
+fn job_body() -> String {
     let digest = "0".repeat(64);
-    let body = serde_json::json!({
+    serde_json::json!({
         "job_id": "00000000000000000001-0123456789abcdef",
         "target_sequence": 1,
         "snapshot_bytes": 4096,
@@ -173,7 +171,14 @@ async fn prepare_outlasts_the_admin_timeout() {
         "status": "prepared",
         "completed_files": []
     })
-    .to_string();
+    .to_string()
+}
+
+#[tokio::test]
+async fn prepare_outlasts_the_admin_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = job_body();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = read_request(&mut socket).await;
@@ -191,6 +196,41 @@ async fn prepare_outlasts_the_admin_timeout() {
         .await
         .expect("prepare waits for the export");
     assert_eq!(job.target_sequence, 1);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "takes 40 seconds: it outlasts a kernel timer"]
+async fn upload_waits_while_the_reader_rehashes_its_own_copy() {
+    const FILE_BYTES: usize = 64 * 1024 * 1024;
+    let path = std::env::temp_dir().join(format!("ytsearch-upload-{}", std::process::id()));
+    std::fs::write(&path, vec![0_u8; FILE_BYTES]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // The body fills the socket buffers, and then the sender can only wait.
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        let mut received = 0;
+        while received < FILE_BYTES {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "the sender gave up");
+            received += read;
+        }
+        respond(&mut socket, "200 OK", &job_body()).await;
+    });
+    let config = RawIndexAdminConfig::new(format!("http://{address}"), "secret");
+    let client = RawIndexAdminClient::new(config).unwrap();
+    let uploaded = client
+        .upload_publication_file(
+            "00000000000000000001-0123456789abcdef",
+            "documents.blocks",
+            &path,
+        )
+        .await;
+    std::fs::remove_file(&path).unwrap();
+    uploaded.expect("the upload waits for the reader");
     server.await.unwrap();
 }
 
