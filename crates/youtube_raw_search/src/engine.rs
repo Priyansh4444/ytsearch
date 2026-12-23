@@ -3,10 +3,9 @@ use crate::{
     cache_io::{ColdReader, ColdWriter},
     channel_ids_equal,
     format::{
-        BLOCK_RECORD_BYTES, DOCUMENT_RECORD_BYTES, DOCUMENTS_MAGIC, FULL_POSITIONS_MAGIC,
-        HEADER_BYTES, LEXICON_MAGIC, METADATA_MAGIC, MappedFile, POSITION_SPOOL_MAGIC,
-        POSITIONS_MAGIC, POSTINGS_MAGIC, read_u16, read_u32, read_u64, read_varint, write_header,
-        write_varint,
+        FULL_POSITIONS_MAGIC, HEADER_BYTES, LEXICON_MAGIC, MappedFile, POSITION_SPOOL_MAGIC,
+        POSITIONS_MAGIC, POSTINGS_MAGIC, read_u16, read_u32, read_u64, read_varint, widen,
+        write_header, write_varint,
     },
     fuzzy::{FUZZY_FILE, FuzzyCandidate, FuzzyIndex, write_index as write_fuzzy_index},
     positions::{PositionCursor, write_remaining_positions},
@@ -73,13 +72,11 @@ const fn phrase_bigram_fast_path_enabled() -> bool {
 fn phrase_bigram_fast_path_enabled() -> bool {
     PHRASE_BIGRAM_FAST_PATH.get()
 }
-const DOCUMENT_RECORD_SPOOL_FILE: &str = ".documents.meta.spool";
 const DOCUMENTS_FILE: &str = "documents.blocks";
 const METADATA_FILE: &str = "documents.meta";
 // A result reads one moment, but decompresses its whole block. Sixteen keeps
 // that waste small (blocks of 64 took 30% of benchmark search time) for a
 // documents file about 1.17 times as large. Readers take any block size.
-const DOCUMENTS_PER_BLOCK: usize = 16;
 const MOMENT_COALESCE_WINDOW_MS: u32 = 20_000;
 /// Hits returned per video group when a search does not set `group_limit`.
 const DEFAULT_GROUP_LIMIT: u8 = 5;
@@ -88,7 +85,6 @@ const DEFAULT_GROUP_LIMIT: u8 = 5;
 fn hits_per_group(params: &SearchParams) -> usize {
     usize::from(params.group_limit.unwrap_or(DEFAULT_GROUP_LIMIT).max(1))
 }
-const METADATA_PREFIX_BYTES: usize = HEADER_BYTES + 8;
 const TYPO_RESULT_THRESHOLD: usize = 5;
 const DROP_RESULT_THRESHOLD: usize = 1;
 const MAX_TOKEN_DROP_CANDIDATES: usize = 20;
@@ -121,11 +117,17 @@ const MAX_DIRECT_POSITION_TARGETS: usize = 128;
 const MAX_EXACT_PROXIMITY_MATCHES: usize = 50_000;
 const MAX_PHRASE_TOKENS: usize = 32;
 const MAX_PHRASE_SLOP: u8 = 8;
-// Schema 9 is schema 7 plus build-time accelerators that change no response,
-// and schema 7 is schema 6 plus the bigram sidecars.
-const GENERATION_FILES_SCHEMA_6: &[&str] = GENERATION_FILES_SCHEMA_9.split_at(9).0;
-const GENERATION_FILES_SCHEMA_7: &[&str] = GENERATION_FILES_SCHEMA_9.split_at(11).0;
-const GENERATION_FILES_SCHEMA_9: [&str; 14] = [
+/// The schema this builder writes.
+///
+/// Schemas 6, 7 and 9 hold the same facts in larger encodings: 6 has no bigram
+/// sidecars, 7 adds them, and 9 adds the accelerators. The reader opens them so
+/// that the image's base index, and generations published before schema 10, keep
+/// serving; nothing writes them. Schemas 5 and 8 are retired.
+const SCHEMA_VERSION: u8 = 10;
+/// The first nine files are the index, the next two the bigram sidecars, and
+/// the last three the accelerators, which change no response. A schema-10
+/// generation has the accelerators unless it was built without them.
+const GENERATION_FILES: [&str; 14] = [
     CHANNELS_FILE,
     VIDEOS_FILE,
     LEXICON_FILE,
@@ -181,7 +183,7 @@ struct IndexDocument {
     t_start_ms: u32,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct VideoMeta {
     id: String,
     #[serde(default)]
@@ -230,11 +232,15 @@ mod accelerators;
 mod bigram;
 mod broad_fast;
 mod builder;
+mod byte_column;
 mod conjunction;
+mod document_store;
 mod moments;
 mod partition;
 mod plan_bounds;
+mod postings;
 mod query_support;
+mod reencode;
 mod single_token;
 mod skips;
 mod storage;
@@ -259,38 +265,17 @@ pub use accelerators::accelerate_generation;
 use builder::BuildPosting;
 pub(crate) use builder::build_publication_candidate;
 pub use builder::{build_index, slice_corpus};
+use document_store::{BlockCache, DocumentRecord, DocumentStore, DocumentTable};
 use moments::MomentCounter;
+use postings::{Checkpoint, PostingCursor, PostingFile, PostingList};
 use query_support::*;
+pub use reencode::{ReencodeReport, reencode_generation};
 #[cfg(test)]
 use single_token::{
     MAX_COMPACT_SPLIT_POSTING_WORK, MAX_COMPACT_SPLIT_PROXIMITY_MATCHES, SplitWorkBudget,
     compact_split_proximity_is_bounded,
 };
 pub(crate) use storage::WarmEngine;
-
-#[derive(Clone, Copy)]
-struct DocumentRecord {
-    block: u32,
-    offset: u32,
-    length: u32,
-    video: u32,
-    tokens: u32,
-    t_start_ms: u32,
-}
-
-#[derive(Clone, Copy)]
-struct SearchDocumentRecord {
-    video: u32,
-    tokens: u32,
-    t_start_ms: u32,
-}
-
-#[derive(Clone, Copy)]
-struct BlockRecord {
-    offset: u64,
-    compressed_length: u32,
-    uncompressed_length: u32,
-}
 
 struct LexiconBuildEntry {
     term: String,
@@ -314,16 +299,15 @@ struct EngineInner {
     channels: Vec<Value>,
     lexicon: Lexicon,
     fuzzy: FuzzyIndex,
-    postings: MappedFile,
+    postings: PostingFile,
     positions: PositionIndex,
     full_positions: PositionIndex,
     text_bigrams: Option<bigram::BigramIndex>,
     title_bigrams: Option<bigram::BigramIndex>,
-    // Schema 9 only.
     accelerators: Option<accelerators::Accelerators>,
     bitmaps: Option<accelerators::Bitmaps>,
     plan_bounds: Option<plan_bounds::PlanBounds>,
-    documents: MappedFile,
+    documents: DocumentStore,
     metadata: DocumentTable,
     // Planned on a background thread after open; scans run as one range
     // until it is set.
@@ -358,14 +342,8 @@ struct PositionIndex {
 }
 
 struct PositionedPostingCursor<'a> {
-    postings: &'a [u8],
-    posting_cursor: usize,
-    first_positions: &'a [u8],
-    first_cursor: usize,
+    postings: PostingCursor<'a>,
     remaining_positions: PositionCursor<'a>,
-    previous_id: u32,
-    decoded: u32,
-    expected: u32,
     skips: Option<Arc<[skips::SkipEntry]>>,
 }
 
@@ -479,13 +457,6 @@ struct PositionalWindow {
     max_offset: u32,
 }
 
-struct DocumentTable {
-    file: MappedFile,
-    documents: usize,
-    blocks: usize,
-    blocks_start: usize,
-}
-
 #[derive(Clone, Copy)]
 struct DocMatch {
     document: u32,
@@ -546,15 +517,6 @@ struct QueryFields {
     title: bool,
     prioritize_position: bool,
     exact_mask: u8,
-}
-
-#[derive(Default)]
-struct BlockCache {
-    blocks: HashMap<u32, Vec<u8>>,
-    /// One zstd context for every block this request decodes. A fresh
-    /// context per block costs a ~96 KiB allocation, and the streaming
-    /// decoder adds two 128 KiB buffers and a growing output on top.
-    decompressor: Option<zstd::bulk::Decompressor<'static>>,
 }
 
 impl SearchBackend for RawSearchEngine {
@@ -1173,12 +1135,9 @@ impl RawSearchEngine {
         let sequence = &sequence[..sequence.len().min(MAX_PROXIMITY_TOKENS)];
         for candidate in matches {
             let (_, video) = self.document_video(candidate.document())?;
-            let document = self.document_value(candidate.document(), cache)?;
             let text_summary = if fields.text && candidate.matches_text() {
-                document
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(|value| positional_summary(value, terms, sequence))
+                let text = self.document_text(candidate.document(), cache)?;
+                Some(positional_summary(&text, terms, sequence))
             } else {
                 None
             };
@@ -1212,7 +1171,6 @@ impl RawSearchEngine {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let full_positions = &self.inner.full_positions;
         // One cursor per distinct token: a phrase that repeats "the" must not
         // walk that token's complete position stream twice.
         let mut cursors = Vec::with_capacity(terms.len());
@@ -1228,23 +1186,10 @@ impl RawSearchEngine {
             let Some(entry) = self.inner.lexicon.lookup(term)? else {
                 return Ok(Vec::new());
             };
-            let (offset, length, frequency) = match field {
-                IndexedField::Text => (entry.text_offset, entry.text_length, entry.text_frequency),
-                IndexedField::Title => (
-                    entry.title_offset,
-                    entry.title_length,
-                    entry.title_frequency,
-                ),
-            };
-            if frequency == 0 {
+            let streams = self.inner.positioned_streams(entry, field)?;
+            if streams.postings.len == 0 {
                 return Ok(Vec::new());
             }
-            let streams = skips::PositionedStreams {
-                postings: self.postings_range(offset, length)?,
-                first_positions: self.inner.positions.range(entry.term, field)?,
-                remaining_positions: full_positions.range(entry.term, field)?,
-                expected: frequency,
-            };
             let skips = self.inner.skips.get_or_build(
                 entry.term,
                 field,
@@ -1252,13 +1197,7 @@ impl RawSearchEngine {
                 self.inner.accelerators.as_ref(),
             );
             cursors.push(PhraseCursor {
-                postings: PositionedPostingCursor::new(
-                    streams.postings,
-                    streams.first_positions,
-                    streams.remaining_positions,
-                    frequency,
-                    skips,
-                ),
+                postings: PositionedPostingCursor::new(streams, skips),
                 id: None,
                 positions: Vec::new(),
             });
@@ -1535,37 +1474,17 @@ impl RawSearchEngine {
         prioritize_position: bool,
         exact_mask: u8,
     ) -> Result<Vec<DocMatch>> {
-        let bytes = self.postings_range(entry.text_offset, entry.text_length)?;
-        let position_bytes = prioritize_position
-            .then(|| self.inner.positions.range(entry.term, IndexedField::Text))
-            .transpose()?;
+        let mut postings = self.inner.postings(entry, IndexedField::Text)?.cursor();
         let mut matches = Vec::with_capacity(entry.text_frequency as usize);
-        let mut cursor = 0_usize;
-        let mut position_cursor = 0_usize;
-        let mut document = 0_u32;
-        while cursor < bytes.len() {
-            document = document.saturating_add(read_varint(bytes, &mut cursor, bytes.len())?);
-            let frequency = read_varint(bytes, &mut cursor, bytes.len())?;
-            let first_position = position_bytes
-                .map(|positions| read_varint(positions, &mut position_cursor, positions.len()))
-                .transpose()?
-                .unwrap_or_default();
-            let document_tokens = self.inner.metadata.document_tokens(document)?;
+        while let Some(document) = postings.next()? {
             let score = bm25(
-                frequency,
-                document_tokens,
+                postings.frequency()?,
+                self.inner.metadata.document_tokens(document)?,
                 self.inner.manifest.average_document_tokens,
             ) * idf
                 * TEXT_QUERY_WEIGHT
-                * token_position_multiplier(first_position, prioritize_position);
+                * postings.position_multiplier(prioritize_position)?;
             matches.push(DocMatch::with_exact_mask(document, score, true, exact_mask));
-        }
-        if matches.len() != entry.text_frequency as usize
-            || position_bytes.is_some_and(|positions| position_cursor != positions.len())
-        {
-            return Err(Error::Corrupt(
-                "text posting/position count does not match lexicon".to_string(),
-            ));
         }
         Ok(matches)
     }
@@ -1595,45 +1514,24 @@ impl RawSearchEngine {
         Ok(matches)
     }
 
-    /// Visits each title posting of `entry`, then checks the posting and
-    /// position counts against the lexicon. Visited videos are in bounds.
+    /// Visits each title posting of `entry`. Visited videos are in bounds.
     fn visit_title_postings(
         &self,
         entry: TermEntry,
         prioritize_position: bool,
         mut visit: impl FnMut(TitlePosting) -> Result<()>,
     ) -> Result<()> {
-        let bytes = self.postings_range(entry.title_offset, entry.title_length)?;
-        let position_bytes = prioritize_position
-            .then(|| self.inner.positions.range(entry.term, IndexedField::Title))
-            .transpose()?;
-        let (mut cursor, mut position_cursor) = (0_usize, 0_usize);
-        let (mut video, mut postings) = (0_u32, 0_u32);
-        while cursor < bytes.len() {
-            video = video.saturating_add(read_varint(bytes, &mut cursor, bytes.len())?);
-            let frequency = read_varint(bytes, &mut cursor, bytes.len())?;
-            let first_position = position_bytes
-                .map(|positions| read_varint(positions, &mut position_cursor, positions.len()))
-                .transpose()?
-                .unwrap_or_default();
-            if video as usize >= self.inner.videos.len() {
-                return Err(Error::Corrupt(
-                    "title posting video is out of bounds".to_string(),
-                ));
-            }
+        let mut postings = self.inner.postings(entry, IndexedField::Title)?.cursor();
+        while let Some(video) = postings.next()? {
             visit(TitlePosting {
                 video,
-                frequency,
-                first_position,
+                frequency: postings.frequency()?,
+                first_position: if prioritize_position {
+                    postings.first_position()?
+                } else {
+                    0
+                },
             })?;
-            postings = postings.saturating_add(1);
-        }
-        if postings != entry.title_frequency
-            || position_bytes.is_some_and(|positions| position_cursor != positions.len())
-        {
-            return Err(Error::Corrupt(
-                "title posting/position count does not match lexicon".to_string(),
-            ));
         }
         Ok(())
     }
@@ -1653,17 +1551,6 @@ impl RawSearchEngine {
             Ok(())
         })?;
         Ok(documents)
-    }
-
-    fn postings_range(&self, offset: usize, length: usize) -> Result<&[u8]> {
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| Error::Corrupt("postings range overflows".to_string()))?;
-        self.inner
-            .postings
-            .bytes()
-            .get(offset..end)
-            .ok_or_else(|| Error::Corrupt("postings range extends beyond file".to_string()))
     }
 
     fn fuzzy_alternatives(
@@ -1739,7 +1626,7 @@ impl RawSearchEngine {
 
         let hits_per_group = hits_per_group(params);
         let full_exact_mask = plans.iter().fold(0, |mask, plan| mask | plan.exact_mask());
-        // Schema 9 answers a complete broad search without scoring every
+        // Accelerators answer a complete broad search without scoring every
         // match; the other dispositions keep the scan below.
         if let Some(order) = broad_fast::accelerated_group_order(params.sort_by.as_deref())
             && let Some(analysis) = self.analyze_broad_plans(&plans, order)?
@@ -2288,12 +2175,10 @@ impl RawSearchEngine {
         cache: &mut BlockCache,
     ) -> Result<Value> {
         let mut source = self.document_value(document, cache)?;
-        if let Some(video) = self.video_for_document(document)
-            && let Some(object) = source.as_object_mut()
-        {
-            object.insert("view_count".to_string(), json!(video.view_count));
-            object.insert("like_count".to_string(), json!(video.like_count));
-            object.insert("comment_count".to_string(), json!(video.comment_count));
+        if let Some(video) = self.video_for_document(document) {
+            source.insert("view_count".to_string(), json!(video.view_count));
+            source.insert("like_count".to_string(), json!(video.like_count));
+            source.insert("comment_count".to_string(), json!(video.comment_count));
         }
         let mut highlights = Vec::with_capacity(2);
         if let Some(text) = source.get("text").and_then(Value::as_str)
@@ -2312,80 +2197,9 @@ impl RawSearchEngine {
             highlights.push(json!({ "field": "title", "snippet": snippet }));
         }
         Ok(json_object([
-            ("document", source),
+            ("document", Value::Object(source)),
             ("highlights", Value::Array(highlights)),
         ]))
-    }
-
-    fn document_value(&self, document: u32, cache: &mut BlockCache) -> Result<Value> {
-        Ok(serde_json::from_slice(
-            self.document_bytes(document, cache)?,
-        )?)
-    }
-
-    /// A moment's `text`, borrowed from its decoded block where it has no
-    /// escapes. Parses only that field; a document the narrow parse rejects
-    /// (a non-string or repeated `text`) is read in full as before.
-    fn document_text<'c>(
-        &self,
-        document: u32,
-        cache: &'c mut BlockCache,
-    ) -> Result<Option<std::borrow::Cow<'c, str>>> {
-        #[derive(Deserialize)]
-        struct TextField<'a> {
-            #[serde(borrow, default)]
-            text: Option<std::borrow::Cow<'a, str>>,
-        }
-        let bytes = self.document_bytes(document, cache)?;
-        if let Ok(field) = serde_json::from_slice::<TextField<'_>>(bytes) {
-            return Ok(field.text);
-        }
-        let value: Value = serde_json::from_slice(bytes)?;
-        Ok(value
-            .get("text")
-            .and_then(Value::as_str)
-            .map(|text| std::borrow::Cow::Owned(text.to_string())))
-    }
-
-    fn document_bytes<'c>(&self, document: u32, cache: &'c mut BlockCache) -> Result<&'c [u8]> {
-        let record = self.inner.metadata.document(document)?;
-        if let std::collections::hash_map::Entry::Vacant(entry) = cache.blocks.entry(record.block) {
-            let block = self.inner.metadata.block(record.block)?;
-            let start = block.offset as usize;
-            let end = start
-                .checked_add(block.compressed_length as usize)
-                .ok_or_else(|| Error::Corrupt("document block range overflows".to_string()))?;
-            let compressed = self
-                .inner
-                .documents
-                .bytes()
-                .get(start..end)
-                .ok_or_else(|| Error::Corrupt("document block extends beyond file".to_string()))?;
-            let decompressor = match &mut cache.decompressor {
-                Some(decompressor) => decompressor,
-                slot => slot.insert(zstd::bulk::Decompressor::new()?),
-            };
-            // The output is allocated once at its recorded size; a frame that
-            // decodes to more than that fails here instead of growing it.
-            let uncompressed_length = usize::try_from(block.uncompressed_length)
-                .map_err(|_| Error::Corrupt("document block is too large".to_string()))?;
-            let mut decoded = Vec::with_capacity(uncompressed_length);
-            decompressor.decompress_to_buffer(compressed, &mut decoded)?;
-            if decoded.len() != uncompressed_length {
-                return Err(Error::Corrupt(
-                    "document block length does not match metadata".to_string(),
-                ));
-            }
-            entry.insert(decoded);
-        }
-        let block = &cache.blocks[&record.block];
-        let start = record.offset as usize;
-        let end = start
-            .checked_add(record.length as usize)
-            .ok_or_else(|| Error::Corrupt("document range overflows".to_string()))?;
-        block
-            .get(start..end)
-            .ok_or_else(|| Error::Corrupt("document extends beyond decoded block".to_string()))
     }
 
     pub(crate) fn search_channels(&self, params: &SearchParams) -> Result<Value> {

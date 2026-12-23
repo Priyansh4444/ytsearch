@@ -335,7 +335,7 @@ async fn restart_retires_a_schema_seven_v1_prepared_job_and_prepares_v2() {
     }
 }
 
-/// A schema-9 manifest reduced to its schema-7 files.
+/// A manifest without the files schema 9 added.
 fn without_sidecars(mut manifest: GenerationManifest) -> GenerationManifest {
     for sidecar in ["accelerators.bin", "bitmaps.bin", "plan-bounds.bin"] {
         assert!(manifest.files.remove(sidecar).is_some(), "{sidecar}");
@@ -344,15 +344,17 @@ fn without_sidecars(mut manifest: GenerationManifest) -> GenerationManifest {
 }
 
 #[tokio::test]
-async fn restart_retires_a_schema_seven_v1_manifest_accepted_job() {
+async fn restart_retires_a_manifest_accepted_job_of_an_older_schema() {
     // Schema-8 jobs are what a reader advertising schema-8-v2 persisted before
     // publication was pinned back to schema 7; schema-7-v2 jobs are what a
-    // reader persisted before the schema-9 switch.
+    // reader persisted before the schema-9 switch; schema-9 jobs are what it
+    // persisted before schema 10.
     for (legacy_format, schema) in [
         ("raw-index-schema-7-v1", 7),
         ("raw-index-schema-7-v2", 7),
         ("raw-index-schema-8-v1", 8),
         ("raw-index-schema-8-v2", 8),
+        ("raw-index-schema-9-v1", 9),
     ] {
         let fixture = fixture();
         replace(
@@ -375,7 +377,11 @@ async fn restart_retires_a_schema_seven_v1_manifest_accepted_job() {
             &legacy.compatibility,
         );
         legacy.status = RemoteJobStatus::ManifestAccepted;
-        let mut manifest = without_sidecars(manifest);
+        let mut manifest = if schema == 9 {
+            manifest
+        } else {
+            without_sidecars(manifest)
+        };
         manifest.schema_version = schema;
         if schema == 8 {
             let entry = manifest.files["postings.bin"].clone();
@@ -455,6 +461,94 @@ async fn restart_retires_a_valid_incompatible_manifest_accepted_job() {
             .unwrap()
             .state,
         IndexOperationState::Durable
+    );
+}
+
+/// The files move out of the job before the active manifest names them.
+#[tokio::test]
+async fn activation_resumes_after_a_crash_between_moving_and_activating() {
+    let fixture = fixture();
+    let sequence = replace(
+        &fixture.store,
+        "video-moved",
+        "movedtoken",
+        "operation-moved",
+    );
+    let job = fixture.publication.prepare().await.unwrap();
+    let (generation, manifest) = detached_for_job(&fixture, &job);
+    accept(&fixture.publication, &job, manifest).await;
+    for name in RAW_GENERATION_FILES {
+        upload(&fixture.publication, &job, &generation, name).await;
+    }
+    // The receiver writes the manifest beside the files.
+    let uploaded = fixture
+        .publication
+        .job_directory(&job.job_id)
+        .unwrap()
+        .join(GENERATION_DIRECTORY);
+    assert!(uploaded.join(GENERATION_MANIFEST).is_file());
+    let moved = fixture
+        .publisher
+        .state_directory()
+        .join(format!("generations/{sequence:020}"));
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(&uploaded, &moved).unwrap();
+
+    let restarted = RemotePublication::new(
+        Arc::clone(&fixture.engine),
+        Arc::clone(&fixture.store),
+        Arc::clone(&fixture.publisher),
+    )
+    .unwrap();
+    assert_eq!(restarted.prepare().await.unwrap().job_id, job.job_id);
+    let activated = restarted.activate(&job.job_id).await.unwrap();
+    assert_eq!(activated.status, RemoteJobStatus::Activated);
+    assert_eq!(fixture.engine.sequence(), sequence);
+    assert_eq!(found(&fixture.engine.active().unwrap(), "movedtoken"), 1);
+}
+
+/// A crash after a generation is moved into place and before it is activated,
+/// or a rollback to the one before it, leaves a directory that nothing serves.
+/// If an upgrade then changes the format, the same mutations are built again
+/// under the same sequence, with a different manifest.
+#[tokio::test]
+async fn an_unserved_generation_of_another_format_does_not_block_its_sequence() {
+    let fixture = fixture();
+    let sequence = replace(
+        &fixture.store,
+        "video-unserved",
+        "unservedtoken",
+        "operation-unserved",
+    );
+    let job = fixture.publication.prepare().await.unwrap();
+    assert_eq!(job.target_sequence, sequence);
+    let (generation, manifest) = detached_for_job(&fixture, &job);
+
+    let unserved = fixture
+        .publisher
+        .state_directory()
+        .join(format!("generations/{sequence:020}"));
+    fs::create_dir_all(&unserved).unwrap();
+    fs::write(unserved.join("postings.bin"), b"RAWPOS01").unwrap();
+    let mut older = manifest.clone();
+    older.schema_version = 9;
+    fs::write(
+        unserved.join(GENERATION_MANIFEST),
+        manifest_bytes(&older).unwrap(),
+    )
+    .unwrap();
+
+    accept(&fixture.publication, &job, manifest.clone()).await;
+    for name in RAW_GENERATION_FILES {
+        upload(&fixture.publication, &job, &generation, name).await;
+    }
+    let activated = fixture.publication.activate(&job.job_id).await.unwrap();
+    assert_eq!(activated.status, RemoteJobStatus::Activated);
+    assert_eq!(fixture.engine.sequence(), sequence);
+    assert_eq!(found(&fixture.engine.active().unwrap(), "unservedtoken"), 1);
+    assert_eq!(
+        fs::read(unserved.join(GENERATION_MANIFEST)).unwrap(),
+        manifest_bytes(&manifest).unwrap()
     );
 }
 

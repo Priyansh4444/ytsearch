@@ -22,7 +22,8 @@ A complete video replacement is one idempotent WAL operation. Publication
 streams the base corpus and mutations into a candidate, validates checksums and
 opens the candidate, atomically changes the active manifest, then swaps an
 `Arc<RawSearchEngine>` behind an `RwLock`. Queries never read a partially built
-generation.
+generation. [Index format](index-format.md) describes a generation's files and
+how to change their schema and go back.
 
 ## Crates
 

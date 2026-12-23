@@ -80,7 +80,8 @@ curl -fsS 'https://ytsearch-api-raw-production.fly.dev/api/search?q=I&youtuber=%
 
 `I` should return Theo's most recent indexed uploads first. `fable on high`
 should put `A proper guide to Fable 5` near the top with relevant snippets.
-Use `scripts/raw-schema-differential.sh` before shipping an index-format change;
+Use `scripts/raw-schema-differential.sh` before shipping an
+[index-format](../index-format.md) change;
 use the [API differential](api-changes.md) for response-preserving API changes.
 
 For ranking changes beyond these spot checks, the

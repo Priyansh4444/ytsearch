@@ -19,10 +19,9 @@ const BACKEND: &str = "raw";
 const ACTIVE_MANIFEST: &str = "active-generation.json";
 const GENERATION_MANIFEST: &str = "manifest.json";
 const REMOTE_PUBLICATION_WORK: &str = "work/remote-publication";
-// Publication builds schema 9 (schema 7 plus accelerators). The reader still
-// opens schema-7 generations, so an active schema-7 generation keeps serving
-// until the first schema-9 publication replaces it.
-pub const RAW_GENERATION_FORMAT: &str = "raw-index-schema-9-v1";
+// A reader and a builder must agree on this. An active generation of an older
+// schema keeps serving until the first publication replaces it.
+pub const RAW_GENERATION_FORMAT: &str = "raw-index-schema-10-v1";
 const CORPUS_IDENTITY_DOMAIN: &[u8] = b"ytsearch raw corpus identity v1\0";
 
 #[derive(Clone, Debug)]
@@ -311,7 +310,12 @@ impl Publisher {
         }
 
         fs::create_dir_all(self.paths.state_directory.join("generations")).map_err(map_io)?;
-        if final_path.exists() {
+        // Moved into place by an attempt that stopped before activating it.
+        let unserved = final_path.exists();
+        if unserved
+            && fs::read(final_path.join(GENERATION_MANIFEST))
+                .is_ok_and(|manifest| manifest == expected_manifest)
+        {
             let existing =
                 open_exact_generation(sequence, final_path, expected_manifest, recent_searches)?;
             self.activate(sequence, &generation_name)?;
@@ -335,6 +339,11 @@ impl Publisher {
             .warmed_for_activation(recent_searches)
             .map_err(map_raw)?;
 
+        if unserved {
+            // Another build of the same mutations: one from before an upgrade,
+            // or one that was rolled back.
+            fs::remove_dir_all(&final_path).map_err(map_io)?;
+        }
         fs::rename(incoming_path, &final_path).map_err(map_io)?;
         sync_directory(&self.paths.state_directory.join("generations"))?;
         self.activate(sequence, &generation_name)?;

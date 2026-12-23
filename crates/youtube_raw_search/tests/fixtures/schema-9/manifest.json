@@ -1,0 +1,70 @@
+{
+  "schema_version": 9,
+  "documents": 559,
+  "videos": 29,
+  "channels": 4,
+  "terms": 63,
+  "blocks": 35,
+  "average_document_tokens": 10.232558,
+  "max_view_count": 4885,
+  "max_like_count": 375,
+  "max_comment_count": 6,
+  "files": {
+    "accelerators.bin": {
+      "bytes": 30520,
+      "blake3": "63bec52496e1dfe9ed2ea7dfac21fb6fb20f3d8ce111fa985ff6a3fc9d6d9cc1"
+    },
+    "bigrams.text.bin": {
+      "bytes": 26166,
+      "blake3": "cc96c41b1b323af79094609fdf71c91d82858c32f739ef989b8418c2f23c9ebb"
+    },
+    "bigrams.title.bin": {
+      "bytes": 2008,
+      "blake3": "0d3a71cb776a7555817f7444baa59fb6d523901827909f10632171d067706e3b"
+    },
+    "bitmaps.bin": {
+      "bytes": 384,
+      "blake3": "c18d4ac30d8c0d182d493f84120d85989ee5b4ae28b04dbcedf21e65d7396e39"
+    },
+    "channels.json": {
+      "bytes": 309,
+      "blake3": "7f5f6afb66b7ed20b9ee497c40b28b5f2cf8b866290e171a297309364427456f"
+    },
+    "documents.blocks": {
+      "bytes": 41152,
+      "blake3": "0ed7bba77f458b1e5dfb971a3180a0f1bcf23a6d15e77f24322c6bb32f081a85"
+    },
+    "documents.meta": {
+      "bytes": 14000,
+      "blake3": "8a750c9a5febf97666b09fd0c8adfa23f03237d46c8b97b139cdaf34c1a60834"
+    },
+    "fuzzy.bin": {
+      "bytes": 3036,
+      "blake3": "8daac7af81e3fa29f9f80a2714035c50424e7997e49b879d6a7bc7ba46c3184e"
+    },
+    "lexicon.bin": {
+      "bytes": 2869,
+      "blake3": "7a0aa9f63cd081be29e55cadcdb533826cce9903d85c91c44fe1df5ba3f4abc9"
+    },
+    "plan-bounds.bin": {
+      "bytes": 764,
+      "blake3": "0dac5da26cddc367361222db6c1f3aea427ce7dd8c5b37e63f3c45dc149886fe"
+    },
+    "positions.bin": {
+      "bytes": 4938,
+      "blake3": "2c30b07aa70323fc422e9aaae1ffc5f8d1682ef5591d1c606810b7baa268e8d7"
+    },
+    "positions.full.bin": {
+      "bytes": 1943,
+      "blake3": "4af11d49049b132ae7a07b2064370cebf2a6d38d9c0d42d55200b0b26b20b93f"
+    },
+    "postings.bin": {
+      "bytes": 8850,
+      "blake3": "db61778fcce8a39f4dfcbd64a6ae6d62b6ab5751849e5a3b21d1a8f7057c367b"
+    },
+    "videos.json": {
+      "bytes": 7917,
+      "blake3": "80251fe3ab281a4a7ce196fae48be223be406e77f52908739c4354e537b85a17"
+    }
+  }
+}

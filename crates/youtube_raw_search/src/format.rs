@@ -3,16 +3,14 @@ use memmap2::{Mmap, MmapOptions};
 use std::{fs::File, path::Path, sync::Arc};
 
 pub const LEXICON_MAGIC: &[u8; 8] = b"RAWLEX01";
-pub const POSTINGS_MAGIC: &[u8; 8] = b"RAWPOS01";
-pub const POSITIONS_MAGIC: &[u8; 8] = b"RAWLOC01";
+pub const POSTINGS_MAGIC: &[u8; 8] = b"RAWPOS02";
+pub const POSITIONS_MAGIC: &[u8; 8] = b"RAWLOC02";
 pub const FULL_POSITIONS_MAGIC: &[u8; 8] = b"RAWFUL01";
 pub const POSITION_SPOOL_MAGIC: &[u8; 8] = b"RAWSPL01";
-pub const DOCUMENTS_MAGIC: &[u8; 8] = b"RAWDOC01";
-pub const METADATA_MAGIC: &[u8; 8] = b"RAWMET02";
+pub const DOCUMENTS_MAGIC: &[u8; 8] = b"RAWDOC02";
+pub const METADATA_MAGIC: &[u8; 8] = b"RAWMET03";
 pub const FUZZY_MAGIC: &[u8; 8] = b"RAWFUZ01";
 pub const HEADER_BYTES: usize = 16;
-pub const DOCUMENT_RECORD_BYTES: usize = 24;
-pub const BLOCK_RECORD_BYTES: usize = 16;
 
 const PREFETCH_PAGE_BYTES: usize = 4096;
 
@@ -99,6 +97,12 @@ impl MappedFile {
     pub fn advise_random(&self) {
         let _ = self.bytes.advise(memmap2::Advice::Random);
     }
+}
+
+/// An index into a file, from the 32 bits it is stored in.
+#[inline]
+pub fn widen(number: u32) -> usize {
+    usize::try_from(number).unwrap_or(usize::MAX)
 }
 
 pub fn read_u16(bytes: &[u8], offset: usize) -> Result<u16> {
@@ -208,7 +212,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let active = dir.path().join("active");
         let incoming = dir.path().join("incoming");
-        std::fs::write(&active, b"RAWPOS01original")?;
+        std::fs::write(&active, b"RAWPOS02original")?;
         let current = MappedFile::open(&active, POSTINGS_MAGIC)?;
         std::fs::hard_link(&active, &incoming)?;
 
@@ -226,7 +230,7 @@ mod tests {
         let weak = Arc::downgrade(&current.bytes);
         drop(current);
         std::fs::remove_file(&active)?;
-        if next.bytes() != b"RAWPOS01original" {
+        if next.bytes() != b"RAWPOS02original" {
             return Err("removing the old generation invalidated the new one".into());
         }
         drop(next);
@@ -243,13 +247,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let active = dir.path().join("active");
         let incoming = dir.path().join("incoming");
-        std::fs::write(&active, b"RAWPOS01original")?;
+        std::fs::write(&active, b"RAWPOS02original")?;
         let current = MappedFile::open(&active, POSTINGS_MAGIC)?;
 
-        std::fs::write(&incoming, b"RAWPOS01modified")?;
+        std::fs::write(&incoming, b"RAWPOS02modified")?;
         std::fs::rename(&incoming, &active)?;
         let next = MappedFile::open(&active, POSTINGS_MAGIC)?;
-        if current.bytes() != b"RAWPOS01original" || next.bytes() != b"RAWPOS01modified" {
+        if current.bytes() != b"RAWPOS02original" || next.bytes() != b"RAWPOS02modified" {
             return Err("readers did not retain independent generations".into());
         }
         Ok(())

@@ -1,18 +1,19 @@
-//! Schema-9 fast path for broad grouped searches.
+//! Fast path for broad grouped searches on an accelerated generation.
 //!
-//! The schema-7 path scores every matched document to find a page of video
-//! groups. With schema-9 accelerators the same response comes from:
+//! The plain path scores every matched document to find a page of video
+//! groups. With accelerators the same response comes from:
 //!
 //! 1. Exact totals from document sets. A document matches a term plan when
 //!    one of its text alternatives has a posting there or one of its title
 //!    alternatives matches the document's video; `found`, `total_moments`,
 //!    and the matched-document count follow from walking the conjunction.
 //! 2. The groups that can reach the page. For relevance, every window of
-//!    window of document IDs (its size set by `plan-bounds.bin`) has an upper bound on its best rank: the exact
-//!    mask its exact alternatives allow, and the sum of each alternative's
-//!    maximum contribution in the window. Windows whose bound cannot beat the
-//!    current `required`-th group are never scored. For field sorts, the
-//!    groups are the leading matched videos by that field, ties included.
+//!    document IDs (its size set by `plan-bounds.bin`) has an upper bound on
+//!    its best rank: the exact mask its exact alternatives allow, and the sum
+//!    of each alternative's maximum contribution in the window. Windows whose
+//!    bound cannot beat the current `required`-th group are never scored. For
+//!    field sorts, the groups are the leading matched videos by that field,
+//!    ties included.
 //! 3. Those groups completed from all of their documents with the scan's own
 //!    streams, so scores, hits, and moments are the scan's.
 //!
@@ -258,7 +259,7 @@ impl GroupRank {
 
 impl RawSearchEngine {
     /// Exact totals and per-window rank bounds for a broad plan set, or
-    /// `None` without schema-9 accelerators.
+    /// `None` without accelerators.
     ///
     /// Relevance needs a tight bound for every plan: a plan with several
     /// alternatives uses its stored plan bound, and without one the scan is
@@ -386,9 +387,7 @@ impl RawSearchEngine {
             self.inner.accelerators.as_ref(),
             self.inner.bitmaps.as_ref(),
         ) else {
-            return Err(Error::Corrupt(
-                "schema-9 accelerators are missing".to_string(),
-            ));
+            return Err(Error::Corrupt("accelerators are missing".to_string()));
         };
         let documents = self.inner.manifest.documents;
         let average = self.inner.manifest.average_document_tokens;
@@ -426,38 +425,20 @@ impl RawSearchEngine {
                     }
                 }
                 if decode_postings {
-                    let postings = self.postings_range(entry.text_offset, entry.text_length)?;
-                    let positions = self.inner.positions.range(entry.term, IndexedField::Text)?;
-                    let (mut cursor, mut position_cursor, mut document) = (0, 0, 0_u32);
-                    let mut decoded = 0_u32;
-                    while cursor < postings.len() {
-                        document = document
-                            .checked_add(read_varint(postings, &mut cursor, postings.len())?)
-                            .filter(|document| *document < documents)
-                            .ok_or_else(|| {
-                                Error::Corrupt("text posting document is out of bounds".to_string())
-                            })?;
-                        let frequency = read_varint(postings, &mut cursor, postings.len())?;
+                    let mut postings = self.inner.postings(entry, IndexedField::Text)?.cursor();
+                    while let Some(document) = postings.next()? {
                         plan_text.set(document);
-                        decoded += 1;
                         if blocks.is_none() {
-                            let first_position =
-                                read_varint(positions, &mut position_cursor, positions.len())?;
-                            let tokens = self.inner.metadata.search_document(document)?.tokens;
+                            let tokens = self.inner.metadata.document_tokens(document)?;
                             let factor = accelerators::score_factor(
-                                frequency,
+                                postings.frequency()?,
                                 tokens,
                                 average,
-                                first_position,
+                                postings.first_position()?,
                             );
                             let window = &mut window_maxima[(document / window_documents) as usize];
                             *window = window.max(factor);
                         }
-                    }
-                    if decoded != entry.text_frequency {
-                        return Err(Error::Corrupt(
-                            "text posting count does not match lexicon".to_string(),
-                        ));
                     }
                 }
                 let constant = f64::from(self.alternative_idf(entry))

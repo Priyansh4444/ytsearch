@@ -26,6 +26,9 @@ ref=$1 output=$2
 
 source_dir=$REPO_ROOT
 if [ "$ref" != "." ]; then
+  # Cargo tells checkouts in one target directory apart only by file times, so
+  # building `.` after a ref would return the ref's binary.
+  target="$target-ref"
   perf_source "$ref" "$(mktemp -d /tmp/ytsearch-perf-src.XXXXXX)"
   source_dir=$PERF_SOURCE
 fi

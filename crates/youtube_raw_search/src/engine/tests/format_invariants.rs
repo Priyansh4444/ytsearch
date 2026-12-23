@@ -21,28 +21,18 @@ fn format_schema(format: &str) -> u8 {
 #[test]
 fn published_files_match_the_reader_schema_file_list() {
     assert_eq!(
-        names(&GENERATION_FILES_SCHEMA_9),
+        names(&GENERATION_FILES),
         names(&youtube_index_store::RAW_GENERATION_FILES),
         "publication must upload exactly the files the reader validates"
     );
 }
 
 #[test]
-fn schema_nine_is_schema_seven_plus_sidecars() {
-    let mut expected = names(GENERATION_FILES_SCHEMA_7);
-    expected.insert(crate::engine::accelerators::ACCELERATORS_FILE.to_string());
-    expected.insert(crate::engine::accelerators::BITMAPS_FILE.to_string());
-    expected.insert(crate::engine::plan_bounds::PLAN_BOUNDS_FILE.to_string());
-    assert_eq!(names(&GENERATION_FILES_SCHEMA_9), expected);
-}
-
-#[test]
 fn every_hot_file_belongs_to_every_readable_schema() {
-    for schema in [6, 7, 9] {
-        let files = names(generation_files(schema).expect("readable schema"));
-        for hot in HOT_MAPPED_FILES {
-            assert!(files.contains(hot), "{hot} missing from schema {schema}");
-        }
+    // Schema 6 has the shortest list, and every other list extends it.
+    let files = names(GENERATION_FILES.split_at(9).0);
+    for hot in HOT_MAPPED_FILES {
+        assert!(files.contains(hot), "{hot} is missing from schema 6");
     }
 }
 
@@ -63,8 +53,14 @@ fn the_advertised_format_is_the_schema_publication_builds() {
         "RAW_GENERATION_FORMAT must name the schema publication builds"
     );
     assert_eq!(
-        names(generation_files(engine.inner.manifest.schema_version).expect("readable")),
+        engine
+            .inner
+            .manifest
+            .files
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
         names(&youtube_index_store::RAW_GENERATION_FILES),
-        "publication must upload exactly the files its schema lists"
+        "publication must upload exactly the files it builds"
     );
 }
