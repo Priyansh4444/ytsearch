@@ -33,15 +33,16 @@ COPY --from=builder /build/target/release/youtube-raw-search /usr/local/bin/yout
 COPY raw-search-entrypoint /usr/local/bin/raw-search-entrypoint
 COPY --from=builder /build/target/release/youtube-semantic /usr/local/bin/youtube-semantic
 COPY --from=semantic-assets /opt/semantic /opt/semantic
-COPY config/qdrant-semantic.reader.yaml /opt/semantic/qdrant.yaml
+COPY --chmod=0644 config/qdrant-semantic.reader.yaml /opt/semantic/qdrant.yaml
 COPY scripts/semantic-sidecar.sh /usr/local/bin/semantic-sidecar
 ENV SEMANTIC_MODEL_DIR=/opt/semantic/model \
     ORT_DYLIB_PATH=/opt/semantic/runtime/onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0 \
     SEMANTIC_COLLECTION=ytsearch_semantic_pilot_experimental_128 \
     SEMANTIC_DIMENSIONS=128
-# Fail the build, not the Machine, when a native library is missing on this base.
+# Check access as the sidecar user even when the build archive used umask 077.
 RUN chmod 0755 /usr/local/bin/raw-search-entrypoint /usr/local/bin/semantic-sidecar \
     && /usr/local/bin/youtube-raw-search --help >/dev/null \
-    && /opt/semantic/qdrant/qdrant --version >/dev/null \
+    && gosu rawsearch test -r /opt/semantic/qdrant.yaml \
+    && gosu rawsearch /opt/semantic/qdrant/qdrant --version >/dev/null \
     && ! ldd /usr/local/bin/youtube-semantic "$ORT_DYLIB_PATH" | grep -F 'not found'
 ENTRYPOINT ["raw-search-entrypoint"]

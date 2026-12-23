@@ -52,10 +52,13 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Traps
 
-- **Direct Raw requests bypass creator aliases.** Use canonical `@t3dotgg`
-  in raw benchmarks. The API alias `@theo` produces empty scoped Raw results
-  and does not match returned canonical handles. Keep the fixture IDs and
-  snippet assertions intact when correcting a handle.
+- **Direct Raw requests bypass creator aliases.** The benchmark corpus stores
+  `@t3dotgg`. Production stored `@theo` on 2026-12-21. Check the handle on a
+  known video in the target index and compare both spellings through the
+  public API. An empty scoped Raw result can mean the handle differs. Keep
+  the original run. For a separate timing run, use temporary `CASES_FILE`
+  and `CONTRACT_FILE` copies with only that handle changed. Preserve the
+  expected IDs and snippet tokens, and report remaining ranking differences.
 - **The API caches responses.** The API asks the reader for
   `use_cache=true&cache_ttl=60`, and repeated `/api/search` calls are served from
   that cache in under 5 ms. Benchmark the reader directly with the captured
