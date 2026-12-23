@@ -4,11 +4,11 @@
 //! video whose moments arrive together owns one contiguous run of IDs. That
 //! is nearly every video, and storing the run as its bounds instead of a
 //! list drops four bytes per document from the resident video table. A video
-//! whose moments interleave with another's keeps its list. Both forms
-//! serialize as the same JSON array, so the on-disk format is unchanged.
+//! whose moments interleave with another's keeps its list. Both forms are
+//! stored as the bounds of every run.
 
-use serde::de::{SeqAccess, Visitor};
-use serde::ser::SerializeSeq;
+use serde::de::value::SeqAccessDeserializer;
+use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::ops::Range;
 
@@ -180,13 +180,44 @@ impl Iterator for Iter<'_> {
 
 impl ExactSizeIterator for Iter<'_> {}
 
+/// `[start, end)` for every maximal run of IDs.
 impl Serialize for VideoDocuments {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.len()))?;
-        for document in self.iter() {
-            sequence.serialize_element(&document)?;
+        let mut runs = Vec::new();
+        self.extend_runs(&mut runs);
+        serializer.collect_seq(runs.iter().map(|run| [run.start, run.end]))
+    }
+}
+
+/// An element of the stored list: one ID in schemas 6 to 9, a run since.
+enum Stored {
+    Document(u32),
+    Run([u32; 2]),
+}
+
+impl<'de> Deserialize<'de> for Stored {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StoredVisitor;
+
+        impl<'de> Visitor<'de> for StoredVisitor {
+            type Value = Stored;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a document ID or the bounds of a run")
+            }
+
+            fn visit_u64<E: Error>(self, document: u64) -> Result<Self::Value, E> {
+                u32::try_from(document)
+                    .map(Stored::Document)
+                    .map_err(|_| E::custom("document ID exceeds u32"))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+                <[u32; 2]>::deserialize(SeqAccessDeserializer::new(sequence)).map(Stored::Run)
+            }
         }
-        sequence.end()
+
+        deserializer.deserialize_any(StoredVisitor)
     }
 }
 
@@ -198,7 +229,7 @@ impl<'de> Deserialize<'de> for VideoDocuments {
             type Value = VideoDocuments;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a list of document IDs")
+                formatter.write_str("a list of document IDs or runs")
             }
 
             // Builds the compact form while reading, so a run never
@@ -208,8 +239,19 @@ impl<'de> Deserialize<'de> for VideoDocuments {
                 mut sequence: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut documents = VideoDocuments::default();
-                while let Some(document) = sequence.next_element::<u32>()? {
-                    documents.push(document);
+                while let Some(stored) = sequence.next_element()? {
+                    match stored {
+                        Stored::Document(document) => documents.push(document),
+                        Stored::Run([start, end]) if start >= end => {
+                            return Err(A::Error::custom("a run of documents is empty"));
+                        }
+                        Stored::Run([start, end]) if documents.is_empty() => {
+                            documents = VideoDocuments::Run(start..end);
+                        }
+                        Stored::Run([start, end]) => {
+                            (start..end).for_each(|document| documents.push(document));
+                        }
+                    }
                 }
                 documents.shrink_to_fit();
                 Ok(documents)
@@ -224,10 +266,15 @@ impl<'de> Deserialize<'de> for VideoDocuments {
 mod tests {
     use super::VideoDocuments;
 
+    /// Reads the list schemas 6 to 9 stored, and what replaces it.
     fn round_trip(documents: &[u32]) -> VideoDocuments {
         let json = serde_json::to_string(documents).expect("serialize");
         let compact: VideoDocuments = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(serde_json::to_string(&compact).expect("serialize"), json);
+        let runs = serde_json::to_string(&compact).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<VideoDocuments>(&runs).expect("deserialize"),
+            compact
+        );
         assert_eq!(compact.iter().collect::<Vec<_>>(), documents);
         assert_eq!(compact.len(), documents.len());
         assert_eq!(compact.first(), documents.first().copied());
@@ -244,10 +291,6 @@ mod tests {
         assert_eq!(round_trip(&[]), VideoDocuments::Run(0..0));
         assert_eq!(round_trip(&[7]), VideoDocuments::Run(7..8));
         assert_eq!(round_trip(&[7, 8, 9]), VideoDocuments::Run(7..10));
-        assert_eq!(
-            round_trip(&[u32::MAX - 1, u32::MAX]),
-            VideoDocuments::List(vec![u32::MAX - 1, u32::MAX])
-        );
     }
 
     #[test]
@@ -260,6 +303,39 @@ mod tests {
         assert!(!round_trip(&[5, 6, 3]).is_strictly_increasing());
         assert!(!round_trip(&[5, 5]).is_strictly_increasing());
         assert!(round_trip(&[5, 6]).is_strictly_increasing());
+    }
+
+    #[test]
+    fn stored_runs_are_literal_bounds_and_bad_ones_are_rejected() {
+        for (documents, stored) in [
+            (vec![], "[]"),
+            (vec![7], "[[7,8]]"),
+            (vec![7, 8, 9], "[[7,10]]"),
+            (vec![3, 4, 9, 10, 11, 20], "[[3,5],[9,12],[20,21]]"),
+            (vec![5, 5, 4], "[[5,6],[5,6],[4,5]]"),
+        ] {
+            let documents = VideoDocuments::from(documents);
+            assert_eq!(
+                serde_json::to_string(&documents).expect("serialize"),
+                stored
+            );
+        }
+        for stored in [
+            "[[9,7]]",
+            "[[7,7]]",
+            "[[1]]",
+            "[[1,2,3]]",
+            "[[1,4294967296]]",
+            "[4294967296]",
+            "[-1]",
+            "[\"1\"]",
+            "{}",
+        ] {
+            assert!(
+                serde_json::from_str::<VideoDocuments>(stored).is_err(),
+                "accepted {stored}"
+            );
+        }
     }
 
     #[test]

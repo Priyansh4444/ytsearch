@@ -9,7 +9,7 @@ numbers when you remeasure; projections assume linear growth from them.
 | --- | --- | --- |
 | Searches | 1,223 in 30 days (about 41 a day); API p50 29 ms, p95 269 ms | Axiom `search_query` events |
 | Corpus | 9.37M documents, 69 creators | production `out_of`, `/api/youtubers` |
-| Index size | 1.7 GB for 8.14M documents: about 210 B per document, 52 KB per video, 28 MB per creator | local full index |
+| Index size | schema 9, in production: 2.5 GB for 9.87M documents, 251 B per document. [Schema 10](index-format.md): 1.5 GB, 148 B per document, about 19 MB per creator | copy of production's volume (2026-12-22) |
 | Reader | 4 shared vCPUs, 2 GiB since 2026-11-24 (4 GiB from 2026-11-17, 2.5 GiB before); about 1.3 GB of process memory including about 0.9 GB for the hybrid-search sidecar, index memory-mapped into the rest |  `fly.raw-search.toml`, [reader playbook](playbooks/reader-performance.md) |
 | Publication | rebuilds the whole generation: 71 minutes for 9.37M documents on the queue worker's 2 shared vCPUs (2026-10-07; 70–80 s on a dedicated builder in the schema-6 era) | queue worker logs |
 | Cold start | up to 193 s to checksum and open a generation (2 GB canary, 2026-08-31) | [release gate](operations/raw-publication-release.md) |
@@ -63,7 +63,9 @@ of its timeout, and changing it restarts the reader.
 
 ## Corpus growth: the real limits
 
-Each limit grows linearly with the index (about 28 MB per average creator):
+Each limit grows linearly with the index. Schema 10 is 41% smaller, so the same
+memory and volume hold about 1.69 times as many creators; it does not shorten
+publication, which is the next limit. The figures below are for schema 9:
 
 | Limit | Now | Becomes a problem near |
 | --- | --- | --- |

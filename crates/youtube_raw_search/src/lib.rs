@@ -11,7 +11,8 @@ mod remote_publication;
 
 pub use cache_io::retain_build_page_cache;
 pub use engine::{
-    BuildReport, RawSearchEngine, SliceReport, accelerate_generation, build_index, slice_corpus,
+    BuildReport, RawSearchEngine, ReencodeReport, SliceReport, accelerate_generation, build_index,
+    reencode_generation, slice_corpus,
 };
 pub use mutable::MutationStore;
 pub use publisher::{

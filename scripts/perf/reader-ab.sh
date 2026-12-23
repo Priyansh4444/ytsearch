@@ -3,6 +3,9 @@
 #
 #   scripts/perf/reader-ab.sh <binary-A> <binary-B> [runs]
 #
+# RAW_INDEX_B=<dir> serves B from another index, to compare index formats: pass
+# the same binary twice, or the old one first to compare a whole release.
+#
 # Both readers are pinned to the same fast cores and served the committed
 # requests (reader-requests.txt) in interleaved order. Prints three lines:
 #   wall:     per-request median latency ratios (B/A; < 1 means B is faster)
@@ -17,7 +20,7 @@ set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
 if [ $# -lt 2 ]; then
-  sed -n '2,15p' "$0" >&2
+  sed -n '2,18p' "$0" >&2
   exit 2
 fi
 binary_a=$(realpath "$1") binary_b=$(realpath "$2") runs=${3:-5}
@@ -27,7 +30,7 @@ work="$(mktemp -d /tmp/ytsearch-perf-ab.XXXXXX)"
 
 perf_start_reader "$binary_a" 18120 "$cpus" "$work/a.log"
 pid_a=${PERF_PIDS[-1]}
-perf_start_reader "$binary_b" 18122 "$cpus" "$work/b.log"
+RAW_INDEX="${RAW_INDEX_B:-${RAW_INDEX:-}}" perf_start_reader "$binary_b" 18122 "$cpus" "$work/b.log"
 pid_b=${PERF_PIDS[-1]}
 
 events=task-clock,cycles,instructions

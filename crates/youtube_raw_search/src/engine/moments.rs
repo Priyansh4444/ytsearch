@@ -41,7 +41,7 @@ impl MomentSpans {
             };
             starts.clear();
             for document in run.clone() {
-                starts.push(inner.metadata.search_document(document)?.t_start_ms);
+                starts.push(inner.metadata.document(document)?.t_start_ms);
             }
             let mut rest = starts.as_slice();
             let first = usize::try_from(run.start).unwrap_or(usize::MAX);
@@ -131,7 +131,7 @@ impl RawSearchEngine {
     fn count_recorded_moments(&self, documents: impl Iterator<Item = u32>) -> Result<usize> {
         let mut counter = MomentCounter::default();
         for document in documents {
-            counter.record(self.inner.metadata.search_document(document)?.t_start_ms);
+            counter.record(self.inner.metadata.document(document)?.t_start_ms);
         }
         Ok(counter.clusters)
     }

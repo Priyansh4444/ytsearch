@@ -1223,34 +1223,45 @@ pub(super) fn directory_size(path: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-pub(super) fn generation_files(schema_version: u8) -> Result<&'static [&'static str]> {
-    match schema_version {
-        6 => Ok(GENERATION_FILES_SCHEMA_6),
-        7 => Ok(GENERATION_FILES_SCHEMA_7),
-        9 => Ok(&GENERATION_FILES_SCHEMA_9),
-        _ => Err(Error::Corrupt(format!(
-            "unsupported schema version {schema_version}"
-        ))),
+impl Manifest {
+    pub(super) const fn is_legacy(&self) -> bool {
+        self.schema_version < SCHEMA_VERSION
+    }
+
+    pub(super) fn is_accelerated(&self) -> bool {
+        self.files.contains_key(accelerators::ACCELERATORS_FILE)
+    }
+
+    /// The files a generation of this schema must have, no more and no fewer.
+    fn generation_files(&self) -> Result<&'static [&'static str]> {
+        match self.schema_version {
+            6 => Ok(GENERATION_FILES.split_at(9).0),
+            7 => Ok(GENERATION_FILES.split_at(11).0),
+            SCHEMA_VERSION if !self.is_accelerated() => Ok(GENERATION_FILES.split_at(11).0),
+            9 | SCHEMA_VERSION => Ok(&GENERATION_FILES),
+            schema => Err(Error::Corrupt(format!(
+                "unsupported schema version {schema}; this reader opens schemas 6, 7, 9 and 10"
+            ))),
+        }
     }
 }
 
-pub(super) fn build_manifest_files(
+/// Lengths and checksums of `names` as they are on disk.
+pub(super) fn manifest_files(
     index_path: &Path,
-    schema_version: u8,
+    names: &[&str],
 ) -> Result<BTreeMap<String, ManifestFile>> {
-    let mut files = BTreeMap::new();
-    for &name in generation_files(schema_version)? {
-        let path = index_path.join(name);
-        let bytes = fs::metadata(&path)?.len();
-        files.insert(
-            name.to_string(),
-            ManifestFile {
-                bytes,
+    names
+        .iter()
+        .map(|name| {
+            let path = index_path.join(name);
+            let file = ManifestFile {
+                bytes: fs::metadata(&path)?.len(),
                 blake3: checksum_file(&path)?,
-            },
-        );
-    }
-    Ok(files)
+            };
+            Ok(((*name).to_string(), file))
+        })
+        .collect()
 }
 
 pub(super) fn validate_manifest_files(
@@ -1258,7 +1269,7 @@ pub(super) fn validate_manifest_files(
     manifest: &Manifest,
     validation: ManifestValidation,
 ) -> Result<()> {
-    let generation_files = generation_files(manifest.schema_version)?;
+    let generation_files = manifest.generation_files()?;
     if manifest.files.len() != generation_files.len() {
         return Err(Error::Corrupt(format!(
             "manifest records {} generation files, expected {}",

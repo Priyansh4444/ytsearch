@@ -1,14 +1,12 @@
-//! Schema-9 sidecars: their contents equal what the reader would compute at
-//! run time, and a schema-9 generation answers exactly as its schema-7 source.
+//! Accelerator sidecars: their contents equal what the reader would compute at
+//! run time, and a generation answers the same with and without them.
 
 use super::skips::build_skip_entries;
 use super::*;
-use crate::engine::accelerators::{
-    AcceleratorConfig, BlockBound, score_factor, text_streams, upgrade_to_schema_nine,
-};
+use crate::engine::accelerators::{AcceleratorConfig, BlockBound, add_accelerators, score_factor};
 
 // Small thresholds so a few hundred documents exercise every sidecar part.
-const TEST_CONFIG: AcceleratorConfig = AcceleratorConfig {
+pub(super) const TEST_CONFIG: AcceleratorConfig = AcceleratorConfig {
     min_postings: 8,
     block_postings: 4,
     text_bitmap_budget_bytes: 64,
@@ -24,9 +22,8 @@ const WORDS: [&str; 16] = [
     "that", "world", "code", "coder",
 ];
 
-/// Builds the same skewed corpus twice: a schema-7 generation and a copy
-/// upgraded to schema 9.
-fn schema_pair() -> (TempDir, RawSearchEngine, RawSearchEngine) {
+/// Builds the same skewed corpus twice, and adds accelerators to the second.
+fn accelerated_pair() -> (TempDir, RawSearchEngine, RawSearchEngine) {
     let root = TempDir::new().expect("temp dir");
     let chunks_path = root.path().join("chunks.jsonl");
     let channels_path = root.path().join("channels.jsonl");
@@ -57,14 +54,14 @@ fn schema_pair() -> (TempDir, RawSearchEngine, RawSearchEngine) {
         writeln!(chunks, "{document}").expect("write chunk");
     }
     File::create(&channels_path).expect("channels");
-    let seven = root.path().join("seven");
-    let nine = root.path().join("nine");
-    build_index(&chunks_path, &channels_path, &seven).expect("build schema 7");
-    build_index(&chunks_path, &channels_path, &nine).expect("build schema 9 source");
-    upgrade_to_schema_nine(&nine, TEST_CONFIG).expect("add accelerators");
-    let seven = RawSearchEngine::open(&seven).expect("open schema 7");
-    let nine = RawSearchEngine::open(&nine).expect("open schema 9");
-    (root, seven, nine)
+    let plain = root.path().join("plain");
+    let accelerated = root.path().join("accelerated");
+    build_index(&chunks_path, &channels_path, &plain).expect("build");
+    build_index(&chunks_path, &channels_path, &accelerated).expect("build again");
+    add_accelerators(&accelerated, TEST_CONFIG).expect("add accelerators");
+    let plain = RawSearchEngine::open(&plain).expect("open without accelerators");
+    let accelerated = RawSearchEngine::open(&accelerated).expect("open with accelerators");
+    (root, plain, accelerated)
 }
 
 fn accelerated_terms(engine: &RawSearchEngine) -> Vec<TermEntry> {
@@ -82,10 +79,10 @@ fn accelerated_terms(engine: &RawSearchEngine) -> Vec<TermEntry> {
 }
 
 #[test]
-fn schema_nine_answers_exactly_as_schema_seven() {
-    let (_root, seven, nine) = schema_pair();
-    assert_eq!(nine.inner.manifest.schema_version, 9);
-    assert!(nine.inner.accelerators.is_some() && nine.inner.bitmaps.is_some());
+fn accelerators_change_no_answer() {
+    let (_root, plain, accelerated) = accelerated_pair();
+    assert!(plain.inner.accelerators.is_none() && plain.inner.bitmaps.is_none());
+    assert!(accelerated.inner.accelerators.is_some() && accelerated.inner.bitmaps.is_some());
     let mut queries = vec![
         "the",
         "and the",
@@ -122,9 +119,9 @@ fn schema_nine_answers_exactly_as_schema_seven() {
     }
     for params in &queries {
         assert_eq!(
-            seven.search(params).expect("schema 7 search"),
-            nine.search(params).expect("schema 9 search"),
-            "schema 9 diverged for {:?}",
+            plain.search(params).expect("plain search"),
+            accelerated.search(params).expect("accelerated search"),
+            "accelerators changed the answer to {:?}",
             params.q
         );
     }
@@ -132,14 +129,21 @@ fn schema_nine_answers_exactly_as_schema_seven() {
 
 #[test]
 fn sidecar_checkpoints_equal_runtime_checkpoints() {
-    let (_root, _seven, nine) = schema_pair();
-    let sidecar = nine.inner.accelerators.as_ref().expect("accelerators");
-    let terms = accelerated_terms(&nine);
+    let (_root, _plain, accelerated) = accelerated_pair();
+    let sidecar = accelerated
+        .inner
+        .accelerators
+        .as_ref()
+        .expect("accelerators");
+    let terms = accelerated_terms(&accelerated);
     assert!(terms.len() >= 5, "fixture must accelerate several terms");
     for entry in terms {
-        let streams = text_streams(&nine, entry).expect("streams");
+        let streams = accelerated
+            .inner
+            .positioned_streams(entry, IndexedField::Text)
+            .expect("streams");
         let mut expected = build_skip_entries(streams, TEST_CONFIG.block_postings).expect("build");
-        expected.retain(|checkpoint| checkpoint.decoded < entry.text_frequency);
+        expected.retain(|checkpoint| checkpoint.postings.decoded < entry.text_frequency);
         let stored = sidecar
             .checkpoints(entry.term, streams)
             .expect("valid checkpoints")
@@ -150,30 +154,30 @@ fn sidecar_checkpoints_equal_runtime_checkpoints() {
 
 #[test]
 fn block_bounds_are_the_maximum_factor_of_each_block() {
-    let (_root, _seven, nine) = schema_pair();
-    let sidecar = nine.inner.accelerators.as_ref().expect("accelerators");
-    let average = nine.inner.manifest.average_document_tokens;
-    for entry in accelerated_terms(&nine) {
-        // Independent decode of (document, frequency, first position).
-        let streams = text_streams(&nine, entry).expect("streams");
-        let (mut cursor, mut first_cursor, mut document) = (0, 0, 0_u32);
+    let (_root, _plain, accelerated) = accelerated_pair();
+    let sidecar = accelerated
+        .inner
+        .accelerators
+        .as_ref()
+        .expect("accelerators");
+    let average = accelerated.inner.manifest.average_document_tokens;
+    for entry in accelerated_terms(&accelerated) {
+        let mut cursor = accelerated
+            .inner
+            .postings(entry, IndexedField::Text)
+            .expect("postings")
+            .cursor();
         let mut postings = Vec::new();
-        while cursor < streams.postings.len() {
-            document += read_varint(streams.postings, &mut cursor, streams.postings.len()).unwrap();
-            let frequency =
-                read_varint(streams.postings, &mut cursor, streams.postings.len()).unwrap();
-            let first = read_varint(
-                streams.first_positions,
-                &mut first_cursor,
-                streams.first_positions.len(),
-            )
-            .unwrap();
-            let tokens = nine
+        while let Some(document) = cursor.next().unwrap() {
+            let (frequency, first) = (
+                cursor.frequency().unwrap(),
+                cursor.first_position().unwrap(),
+            );
+            let tokens = accelerated
                 .inner
                 .metadata
-                .search_document(document)
-                .unwrap()
-                .tokens;
+                .document_tokens(document)
+                .unwrap();
             postings.push((document, score_factor(frequency, tokens, average, first)));
         }
         let expected = postings
@@ -192,26 +196,20 @@ fn block_bounds_are_the_maximum_factor_of_each_block() {
 
 #[test]
 fn bitmaps_equal_posting_sets() {
-    let (_root, _seven, nine) = schema_pair();
-    let bitmaps = nine.inner.bitmaps.as_ref().expect("bitmaps");
-    let documents = nine.inner.manifest.documents as usize;
+    let (_root, _plain, accelerated) = accelerated_pair();
+    let bitmaps = accelerated.inner.bitmaps.as_ref().expect("bitmaps");
+    let documents = widen(accelerated.inner.manifest.documents);
     let mut text_bitmaps = 0;
     let mut title_bitmaps = 0;
-    for index in 0..nine.inner.lexicon.count {
-        let (_, entry) = nine.inner.lexicon.entry_at(index).unwrap();
+    for index in 0..accelerated.inner.lexicon.count {
+        let (_, entry) = accelerated.inner.lexicon.entry_at(index).unwrap();
         for field in [IndexedField::Text, IndexedField::Title] {
             let Some(words) = bitmaps.words(entry.term, field) else {
                 continue;
             };
-            let (offset, length) = match field {
-                IndexedField::Text => (entry.text_offset, entry.text_length),
-                IndexedField::Title => (entry.title_offset, entry.title_length),
-            };
-            let bytes = nine.postings_range(offset, length).unwrap();
-            let (mut cursor, mut id, mut expected) = (0, 0_u32, Vec::new());
-            while cursor < bytes.len() {
-                id += read_varint(bytes, &mut cursor, bytes.len()).unwrap();
-                read_varint(bytes, &mut cursor, bytes.len()).unwrap();
+            let mut postings = accelerated.inner.postings(entry, field).unwrap().cursor();
+            let mut expected = Vec::new();
+            while let Some(id) = postings.next().unwrap() {
                 expected.push(id);
             }
             let actual = words
@@ -237,9 +235,9 @@ fn bitmaps_equal_posting_sets() {
 
 #[test]
 fn corrupt_sidecars_are_rejected() {
-    let (root, _seven, nine) = schema_pair();
-    drop(nine);
-    let index = root.path().join("nine");
+    let (root, _plain, accelerated) = accelerated_pair();
+    drop(accelerated);
+    let index = root.path().join("accelerated");
     let path = index.join(crate::engine::accelerators::ACCELERATORS_FILE);
     let mut bytes = fs::read(&path).unwrap();
     // The first directory entry's block count.
@@ -253,16 +251,16 @@ fn corrupt_sidecars_are_rejected() {
 }
 
 #[test]
-fn only_schema_seven_generations_are_upgraded() {
-    let (root, _seven, nine) = schema_pair();
-    drop(nine);
-    let error = upgrade_to_schema_nine(&root.path().join("nine"), TEST_CONFIG)
-        .expect_err("schema 9 must not be upgraded twice");
-    assert!(error.to_string().contains("found schema 9"), "{error}");
+fn accelerators_are_added_only_once() {
+    let (root, _plain, accelerated) = accelerated_pair();
+    drop(accelerated);
+    let error = add_accelerators(&root.path().join("accelerated"), TEST_CONFIG)
+        .expect_err("a second set of accelerators");
+    assert!(error.to_string().contains("already has"), "{error}");
 }
 
 /// The complete scan's grouped response for `plans`, as the broad paths
-/// build it before schema 9.
+/// build it without accelerators.
 fn scanned_group_response(
     engine: &RawSearchEngine,
     params: &SearchParams,
@@ -273,7 +271,7 @@ fn scanned_group_response(
     let hits_per_group = hits_per_group(params);
     let mut groups = engine.empty_group_slots();
     let mut documents = 0;
-    let mut record = |candidate: DocMatch, record: SearchDocumentRecord| {
+    let mut record = |candidate: DocMatch, record: DocumentRecord| {
         documents += 1;
         engine.record_group_match_values(
             &mut groups,
@@ -302,12 +300,12 @@ fn scanned_group_response(
 #[test]
 fn accelerated_broad_pages_equal_the_complete_scan() {
     broad_fast::TEST_WINDOWS.set(Some((4, 2)));
-    let (root, _seven, nine) = schema_pair();
-    compare_accelerated_pages(&nine);
+    let (root, _plain, accelerated) = accelerated_pair();
+    compare_accelerated_pages(&accelerated);
 
     // The same generation scanned as four video-disjoint partitions.
     let partitioned =
-        RawSearchEngine::open_newly_built(&root.path().join("nine")).expect("open schema 9");
+        RawSearchEngine::open_newly_built(&root.path().join("accelerated")).expect("open schema 9");
     let boundaries = partition::video_disjoint_boundaries(&partitioned.inner.videos);
     let splits = [1, 2, 3]
         .map(|quarter| boundaries[boundaries.len() * quarter / 4])
@@ -326,7 +324,7 @@ fn accelerated_broad_pages_equal_the_complete_scan() {
     compare_accelerated_pages(&partitioned);
 }
 
-fn compare_accelerated_pages(nine: &RawSearchEngine) {
+fn compare_accelerated_pages(accelerated: &RawSearchEngine) {
     let fields = query_fields(Some("text,title"), true).expect("fields");
     let sorts = [
         None,
@@ -356,7 +354,7 @@ fn compare_accelerated_pages(nine: &RawSearchEngine) {
         "end of the",
     ] {
         let terms = parse_query(query).expect("parse").terms;
-        let (mut plans, highlights) = nine
+        let (mut plans, highlights) = accelerated
             .conjunction_plans(&terms, fields, true, 0)
             .expect("plans");
         if plans.is_empty() {
@@ -366,7 +364,10 @@ fn compare_accelerated_pages(nine: &RawSearchEngine) {
         let dominant = plans.iter().fold(0, |mask, plan| mask | plan.exact_mask());
         for sort in sorts {
             let order = broad_fast::accelerated_group_order(sort).expect("supported");
-            let Some(analysis) = nine.analyze_broad_plans(&plans, order).expect("analysis") else {
+            let Some(analysis) = accelerated
+                .analyze_broad_plans(&plans, order)
+                .expect("analysis")
+            else {
                 // Only relevance declines, and only for a multi-alternative
                 // plan without a covering stored bound.
                 assert_eq!(order, broad_fast::GroupOrder::Relevance, "{query:?}");
@@ -385,9 +386,9 @@ fn compare_accelerated_pages(nine: &RawSearchEngine) {
                         ..grouped_query(query)
                     };
                     let (expected, documents) =
-                        scanned_group_response(nine, &params, &plans, &highlights, dominant);
+                        scanned_group_response(accelerated, &params, &plans, &highlights, dominant);
                     assert_eq!(analysis.totals.documents, documents, "{query:?}");
-                    let actual = nine
+                    let actual = accelerated
                         .accelerated_broad_page(
                             &params,
                             &plans,
@@ -499,29 +500,30 @@ fn measure_accelerated_broad_relevance() {
 
 #[test]
 fn plan_bounds_cover_each_window_within_one_step() {
-    let (_root, _seven, nine) = schema_pair();
-    let bounds = nine.inner.plan_bounds.as_ref().expect("plan bounds");
+    let (_root, _plain, accelerated) = accelerated_pair();
+    let bounds = accelerated.inner.plan_bounds.as_ref().expect("plan bounds");
     let window = bounds.window_documents();
     assert_eq!(window, TEST_CONFIG.plan_bounds.window_documents);
     let fields = query_fields(Some("text,title"), true).expect("fields");
     let mut checked = 0;
-    for index in 0..nine.inner.lexicon.count {
-        let (term, entry) = nine.inner.lexicon.entry_at(index).unwrap();
+    for index in 0..accelerated.inner.lexicon.count {
+        let (term, entry) = accelerated.inner.lexicon.entry_at(index).unwrap();
         let Some(bound) = bounds.get(entry.term) else {
             continue;
         };
-        let (plans, _) = nine
+        let (plans, _) = accelerated
             .conjunction_plans(&[term.to_string()], fields, true, 0)
             .unwrap();
         assert!(bound.covers(&plans[0]), "{term}");
-        let windows = nine.inner.manifest.documents.div_ceil(window) as usize;
+        let windows = widen(accelerated.inner.manifest.documents.div_ceil(window));
         let mut maxima = vec![0.0_f32; windows];
-        nine.visit_term_plan(&plans[0], |candidate, _| {
-            let slot = &mut maxima[(candidate.document() / window) as usize];
-            *slot = slot.max(candidate.score);
-            Ok(())
-        })
-        .unwrap();
+        accelerated
+            .visit_term_plan(&plans[0], |candidate, _| {
+                let slot = &mut maxima[(candidate.document() / window) as usize];
+                *slot = slot.max(candidate.score);
+                Ok(())
+            })
+            .unwrap();
         let top = maxima.iter().copied().fold(0.0_f32, f32::max);
         let step = f64::from(top) / 255.0 * 1.001;
         for (stored, actual) in bound.maxima().zip(&maxima) {
@@ -532,7 +534,7 @@ fn plan_bounds_cover_each_window_within_one_step() {
             );
         }
         // Fewer alternatives or disabled position boosts only lower scores.
-        let (unboosted, _) = nine
+        let (unboosted, _) = accelerated
             .conjunction_plans(
                 &[term.to_string()],
                 query_fields(Some("text"), false).unwrap(),
@@ -544,15 +546,16 @@ fn plan_bounds_cover_each_window_within_one_step() {
             && plan.alternatives.len() > 1
             && bound.covers(plan)
         {
-            nine.visit_term_plan(plan, |candidate, _| {
-                let stored = bound
-                    .maxima()
-                    .nth((candidate.document() / window) as usize)
-                    .unwrap();
-                assert!(stored >= f64::from(candidate.score) * (1.0 - 1e-6));
-                Ok(())
-            })
-            .unwrap();
+            accelerated
+                .visit_term_plan(plan, |candidate, _| {
+                    let stored = bound
+                        .maxima()
+                        .nth((candidate.document() / window) as usize)
+                        .unwrap();
+                    assert!(stored >= f64::from(candidate.score) * (1.0 - 1e-6));
+                    Ok(())
+                })
+                .unwrap();
         }
         checked += 1;
     }
@@ -561,13 +564,13 @@ fn plan_bounds_cover_each_window_within_one_step() {
 
 #[test]
 fn corrupt_plan_bounds_are_rejected() {
-    let (root, _seven, nine) = schema_pair();
-    let terms = nine.inner.lexicon.count;
-    let documents = nine.inner.manifest.documents;
-    drop(nine);
+    let (root, _plain, accelerated) = accelerated_pair();
+    let terms = accelerated.inner.lexicon.count;
+    let documents = accelerated.inner.manifest.documents;
+    drop(accelerated);
     let path = root
         .path()
-        .join("nine")
+        .join("accelerated")
         .join(crate::engine::plan_bounds::PLAN_BOUNDS_FILE);
     let mut bytes = fs::read(&path).unwrap();
     // The first entry's alternative count.

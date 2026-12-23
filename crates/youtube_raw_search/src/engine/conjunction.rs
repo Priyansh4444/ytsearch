@@ -1,7 +1,7 @@
 use super::*;
 
 const ALWAYS_DOCUMENT_VALIDATE_TARGETS: usize = 128;
-/// Postings in one schema-9 accelerator block. Seeking decodes at most one
+/// Postings in one accelerator block. Seeking decodes at most one
 /// block per target, so denser targets stay on the sequential scan.
 const CHECKPOINT_SEEK_INTERVAL: u32 = 128;
 
@@ -46,17 +46,12 @@ impl TermPlan {
 }
 
 struct TextAlternativeCursor<'a> {
-    engine: &'a RawSearchEngine,
     alternative: &'a TermAlternative,
-    postings: &'a [u8],
-    positions: Option<&'a [u8]>,
-    posting_cursor: usize,
-    position_cursor: usize,
-    previous_document: u32,
-    decoded: u32,
-    current: Option<(u32, u32, u32)>,
+    postings: PostingCursor<'a>,
+    /// The document of the last posting read, until it is consumed.
+    current: Option<u32>,
     idf: f32,
-    // Seek checkpoints, attached only for pruned schema-9 scans.
+    // Seek checkpoints, attached only for pruned scans.
     skips: Option<Arc<[skips::SkipEntry]>>,
     // Every skip entry before this index precedes the last seek target.
     skip_floor: usize,
@@ -286,19 +281,10 @@ impl RawSearchEngine {
             let mut stream = StreamingTermPlan::new(self, plan)?;
             for cursor in &mut stream.text {
                 let entry = cursor.alternative.entry;
-                let positioned = skips::PositionedStreams {
-                    postings: cursor.postings,
-                    first_positions: self.inner.positions.range(entry.term, IndexedField::Text)?,
-                    remaining_positions: self
-                        .inner
-                        .full_positions
-                        .range(entry.term, IndexedField::Text)?,
-                    expected: entry.text_frequency,
-                };
                 cursor.skips = self.inner.skips.get_or_build(
                     entry.term,
                     IndexedField::Text,
-                    positioned,
+                    self.inner.positioned_streams(entry, IndexedField::Text)?,
                     self.inner.accelerators.as_ref(),
                 );
             }
@@ -317,7 +303,7 @@ impl RawSearchEngine {
         mut visit: F,
     ) -> Result<()>
     where
-        F: FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        F: FnMut(DocMatch, DocumentRecord) -> Result<()>,
     {
         for stream in streams.iter_mut() {
             stream.seek(documents.start)?;
@@ -325,15 +311,19 @@ impl RawSearchEngine {
         while let Some(target) =
             next_common_document(streams, documents.end, |stream, target| stream.seek(target))?
         {
-            let record = self.inner.metadata.search_document(target)?;
-            let length_norm = self.document_length_norm(record.tokens);
+            let record = self.inner.metadata.document(target)?;
+            let length_norm = self.document_length_norm(target)?;
             visit(take_conjunction(streams, target, length_norm)?, record)?;
         }
         Ok(())
     }
 
-    fn document_length_norm(&self, document_tokens: u32) -> f32 {
-        bm25_length_norm(document_tokens, self.inner.manifest.average_document_tokens)
+    fn document_length_norm(&self, document: u32) -> Result<f32> {
+        let tokens = self.inner.metadata.document_tokens(document)?;
+        Ok(bm25_length_norm(
+            tokens,
+            self.inner.manifest.average_document_tokens,
+        ))
     }
 
     pub(super) fn stream_plan_conjunction(&self, plans: &[TermPlan]) -> Result<Vec<DocMatch>> {
@@ -348,7 +338,7 @@ impl RawSearchEngine {
     #[cfg(test)]
     pub(super) fn visit_term_plan<F>(&self, plan: &TermPlan, visit: F) -> Result<()>
     where
-        F: FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        F: FnMut(DocMatch, DocumentRecord) -> Result<()>,
     {
         self.visit_term_plan_range(plan, 0..self.inner.manifest.documents, visit)
     }
@@ -363,7 +353,7 @@ impl RawSearchEngine {
         visit: F,
     ) -> Result<()>
     where
-        F: FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        F: FnMut(DocMatch, DocumentRecord) -> Result<()>,
     {
         let checkpoints = self.text_checkpoints_at(documents.start);
         self.visit_term_plan_from(plan, documents, checkpoints, visit)
@@ -373,11 +363,11 @@ impl RawSearchEngine {
         &self,
         plan: &TermPlan,
         documents: std::ops::Range<u32>,
-        checkpoints: Option<&HashMap<u32, partition::TextSeekCheckpoint>>,
+        checkpoints: Option<&HashMap<u32, Checkpoint>>,
         mut visit: F,
     ) -> Result<()>
     where
-        F: FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        F: FnMut(DocMatch, DocumentRecord) -> Result<()>,
     {
         let mut stream = StreamingTermPlan::new(self, plan)?;
         if let Some(checkpoints) = checkpoints {
@@ -388,8 +378,8 @@ impl RawSearchEngine {
             if document >= documents.end {
                 break;
             }
-            let record = self.inner.metadata.search_document(document)?;
-            let length_norm = self.document_length_norm(record.tokens);
+            let record = self.inner.metadata.document(document)?;
+            let length_norm = self.document_length_norm(document)?;
             let candidate = stream.take_current(length_norm)?;
             visit(candidate, record)?;
         }
@@ -401,7 +391,7 @@ impl RawSearchEngine {
 
     pub(super) fn visit_plan_conjunction<F>(&self, plans: &[TermPlan], visit: F) -> Result<()>
     where
-        F: FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        F: FnMut(DocMatch, DocumentRecord) -> Result<()>,
     {
         self.visit_plan_conjunction_range(plans, 0..self.inner.manifest.documents, visit)
     }
@@ -415,7 +405,7 @@ impl RawSearchEngine {
         visit: F,
     ) -> Result<()>
     where
-        F: FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        F: FnMut(DocMatch, DocumentRecord) -> Result<()>,
     {
         let checkpoints = self.text_checkpoints_at(documents.start);
         self.visit_plan_conjunction_from(plans, documents, checkpoints, visit)
@@ -425,11 +415,11 @@ impl RawSearchEngine {
         &self,
         plans: &[TermPlan],
         documents: std::ops::Range<u32>,
-        checkpoints: Option<&HashMap<u32, partition::TextSeekCheckpoint>>,
+        checkpoints: Option<&HashMap<u32, Checkpoint>>,
         mut visit: F,
     ) -> Result<()>
     where
-        F: FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        F: FnMut(DocMatch, DocumentRecord) -> Result<()>,
     {
         if plans.len() < 2 {
             return Err(Error::Corrupt(
@@ -451,8 +441,8 @@ impl RawSearchEngine {
                 stream.advance_to(target)
             })?
         {
-            let record = self.inner.metadata.search_document(target)?;
-            let length_norm = self.document_length_norm(record.tokens);
+            let record = self.inner.metadata.document(target)?;
+            let length_norm = self.document_length_norm(target)?;
             visit(take_conjunction(&mut streams, target, length_norm)?, record)?;
         }
 
@@ -473,9 +463,20 @@ impl RawSearchEngine {
             return Ok(());
         };
         let mut retained = Vec::with_capacity(matches.len());
+        // The lines of the last video looked up, and whether it passes. Matches
+        // come in line order, so several in a row belong to one video.
+        let (mut lines, mut passes) = (0..0, false);
         for candidate in matches.drain(..) {
-            let (_, video) = self.document_video(candidate.document())?;
-            if video_matches_filter(video, Some(filter)) {
+            let document = candidate.document();
+            if !lines.contains(&document) {
+                let (_, video) = self.document_video(document)?;
+                passes = video_matches_filter(video, Some(filter));
+                lines = match &video.documents {
+                    video_documents::VideoDocuments::Run(run) => run.clone(),
+                    video_documents::VideoDocuments::List(_) => 0..0,
+                };
+            }
+            if passes {
                 retained.push(candidate);
             }
         }
@@ -519,10 +520,11 @@ impl RawSearchEngine {
         let mut counts = TermCounts::new(std::slice::from_ref(plan));
         for target in targets {
             let document = target.document();
-            let (record, video) = self.document_video(document)?;
+            let (_, video) = self.document_video(document)?;
+            let tokens = self.inner.metadata.document_tokens(document)?;
             let text = self.document_text(document, block_cache)?;
-            counts.count(text.as_deref().unwrap_or_default(), &video.title);
-            let contribution = self.plan_document_contribution(plan, record, &counts);
+            counts.count(&text, &video.title);
+            let contribution = self.plan_document_contribution(plan, tokens, &counts);
             if contribution.matched {
                 matches.push(DocMatch::with_exact_mask(
                     document,
@@ -545,13 +547,14 @@ impl RawSearchEngine {
         let mut counts = TermCounts::new(plans);
         'documents: for target in targets {
             let document = target.document();
-            let (record, video) = self.document_video(document)?;
+            let (_, video) = self.document_video(document)?;
+            let tokens = self.inner.metadata.document_tokens(document)?;
             let text = self.document_text(document, block_cache)?;
-            counts.count(text.as_deref().unwrap_or_default(), &video.title);
+            counts.count(&text, &video.title);
             let mut combined = *target;
 
             for plan in plans {
-                let contribution = self.plan_document_contribution(plan, record, &counts);
+                let contribution = self.plan_document_contribution(plan, tokens, &counts);
                 if !contribution.matched {
                     continue 'documents;
                 }
@@ -570,7 +573,7 @@ impl RawSearchEngine {
     fn plan_document_contribution(
         &self,
         plan: &TermPlan,
-        record: DocumentRecord,
+        tokens: u32,
         counts: &TermCounts<'_>,
     ) -> TargetContribution {
         let mut contribution = TargetContribution::default();
@@ -579,9 +582,9 @@ impl RawSearchEngine {
             if alternative.fields.text
                 && let Some((frequency, first_position)) = counts.text(&alternative.term)
             {
-                contribution.score += bm25(
+                let score = bm25(
                     frequency,
-                    record.tokens,
+                    tokens,
                     self.inner.manifest.average_document_tokens,
                 ) * idf
                     * TEXT_QUERY_WEIGHT
@@ -590,6 +593,7 @@ impl RawSearchEngine {
                         alternative.fields.prioritize_position,
                     )
                     * alternative.score_multiplier;
+                contribution.score += score;
                 contribution.exact_mask |= alternative.fields.exact_mask;
                 contribution.matched = true;
                 contribution.matches_text = true;
@@ -847,7 +851,7 @@ impl RawSearchEngine {
         for (index, target) in targets.iter().enumerate() {
             let document = target.document();
             cursor.seek(document)?;
-            let Some((found, _, _)) = cursor.current else {
+            let Some(found) = cursor.current else {
                 break;
             };
             if found != document {
@@ -858,11 +862,7 @@ impl RawSearchEngine {
                     "targeted text contribution is missing".to_string(),
                 ));
             };
-            let record = self.inner.metadata.document(document)?;
-            let Some(text_match) = cursor.contribution(self.document_length_norm(record.tokens))
-            else {
-                continue;
-            };
+            let text_match = cursor.contribution(document, self.document_length_norm(document)?)?;
             contribution.score = text_match.score;
             contribution.exact_mask = text_match.exact_mask();
             contribution.matched = true;
@@ -881,7 +881,7 @@ impl RawSearchEngine {
             return Ok(None);
         }
         let targets = u32::try_from(target_count).unwrap_or(u32::MAX);
-        // Schema-9 blocks hold 128 postings. Seeking costs more than one
+        // Accelerator blocks hold 128 postings. Seeking costs more than one
         // sequential pass once the targets are denser than that.
         if targets.saturating_mul(CHECKPOINT_SEEK_INTERVAL) >= entry.text_frequency {
             return Ok(None);
@@ -895,21 +895,10 @@ impl RawSearchEngine {
         if !resident {
             return Ok(None);
         }
-        let postings = self.postings_range(entry.text_offset, entry.text_length)?;
-        let first_positions = self.inner.positions.range(entry.term, IndexedField::Text)?;
-        let remaining = self
-            .inner
-            .full_positions
-            .range(entry.term, IndexedField::Text)?;
         Ok(self.inner.skips.get_or_build(
             entry.term,
             IndexedField::Text,
-            skips::PositionedStreams {
-                postings,
-                first_positions,
-                remaining_positions: remaining,
-                expected: entry.text_frequency,
-            },
+            self.inner.positioned_streams(entry, IndexedField::Text)?,
             self.inner.accelerators.as_ref(),
         ))
     }
@@ -925,52 +914,27 @@ impl RawSearchEngine {
         if self.score_targeted_text_from_checkpoints(entry, fields, targets, idf, contributions)? {
             return Ok(());
         }
-        let bytes = self.postings_range(entry.text_offset, entry.text_length)?;
-        let position_bytes = fields
-            .prioritize_position
-            .then(|| self.inner.positions.range(entry.term, IndexedField::Text))
-            .transpose()?;
-        let mut cursor = 0_usize;
-        let mut position_cursor = 0_usize;
-        let mut document = 0_u32;
-        let mut postings = 0_u32;
-        let mut target_index = 0_usize;
-        while cursor < bytes.len() {
-            document = document.saturating_add(read_varint(bytes, &mut cursor, bytes.len())?);
-            let frequency = read_varint(bytes, &mut cursor, bytes.len())?;
-            let first_position = position_bytes
-                .map(|positions| read_varint(positions, &mut position_cursor, positions.len()))
-                .transpose()?
-                .unwrap_or_default();
-            postings = postings.saturating_add(1);
-            while targets
-                .get(target_index)
-                .is_some_and(|target| target.document() < document)
-            {
-                target_index += 1;
+        let mut postings = self.inner.postings(entry, IndexedField::Text)?.cursor();
+        for (target, contribution) in targets.iter().zip(contributions) {
+            let document = target.document();
+            // The posting found for an earlier target can already be past it.
+            if postings.last().is_none_or(|last| last < document) {
+                postings.advance_to(document)?;
             }
-            if targets.get(target_index).map(|target| target.document()) != Some(document) {
+            if postings.last() != Some(document) {
                 continue;
             }
-            let record = self.inner.metadata.document(document)?;
-            let contribution = &mut contributions[target_index];
-            contribution.score += bm25(
-                frequency,
-                record.tokens,
+            let score = bm25(
+                postings.frequency()?,
+                self.inner.metadata.document_tokens(document)?,
                 self.inner.manifest.average_document_tokens,
             ) * idf
                 * TEXT_QUERY_WEIGHT
-                * token_position_multiplier(first_position, fields.prioritize_position);
+                * postings.position_multiplier(fields.prioritize_position)?;
+            contribution.score += score;
             contribution.exact_mask |= fields.exact_mask;
             contribution.matched = true;
             contribution.matches_text = true;
-        }
-        if postings != entry.text_frequency
-            || position_bytes.is_some_and(|positions| position_cursor != positions.len())
-        {
-            return Err(Error::Corrupt(
-                "text posting/position count does not match lexicon".to_string(),
-            ));
         }
         Ok(())
     }
@@ -1017,25 +981,15 @@ impl RawSearchEngine {
 }
 
 impl<'a> TextAlternativeCursor<'a> {
-    fn current_document(&self) -> Option<u32> {
-        self.current.map(|current| current.0)
+    const fn current_document(&self) -> Option<u32> {
+        self.current
     }
 
     fn new(engine: &'a RawSearchEngine, alternative: &'a TermAlternative) -> Result<Self> {
         let entry = alternative.entry;
         Ok(Self {
-            engine,
             alternative,
-            postings: engine.postings_range(entry.text_offset, entry.text_length)?,
-            positions: alternative
-                .fields
-                .prioritize_position
-                .then(|| engine.inner.positions.range(entry.term, IndexedField::Text))
-                .transpose()?,
-            posting_cursor: 0,
-            position_cursor: 0,
-            previous_document: 0,
-            decoded: 0,
+            postings: engine.inner.postings(entry, IndexedField::Text)?.cursor(),
             current: None,
             idf: engine.alternative_idf(entry),
             skips: None,
@@ -1044,91 +998,21 @@ impl<'a> TextAlternativeCursor<'a> {
     }
 
     fn advance_to(&mut self, target: u32) -> Result<()> {
-        if self
-            .current
-            .is_some_and(|(document, _, _)| document >= target)
-        {
-            return Ok(());
+        if self.current.is_none_or(|document| document < target) {
+            self.current = self.postings.advance_to(target)?;
         }
-        self.current = None;
-        // Decode in locals and store once on exit: updating `self` in the
-        // loop kept every cursor in memory, because the loop's error paths
-        // call the allocator.
-        let postings = self.postings;
-        let documents = self.engine.inner.manifest.documents;
-        let frequency_limit = self.alternative.entry.text_frequency;
-        let mut posting_cursor = self.posting_cursor;
-        let mut position_cursor = self.position_cursor;
-        let mut previous_document = self.previous_document;
-        let mut decoded = self.decoded;
-        let mut current = None;
-        while posting_cursor < postings.len() {
-            let delta = read_varint(postings, &mut posting_cursor, postings.len())?;
-            if decoded > 0 && delta == 0 {
-                return Err(Error::Corrupt(
-                    "posting identifiers must be strictly increasing".to_string(),
-                ));
-            }
-            let document = previous_document
-                .checked_add(delta)
-                .ok_or_else(|| Error::Corrupt("posting identifier overflows u32".to_string()))?;
-            if document >= documents {
-                return Err(Error::Corrupt(
-                    "text posting document is out of bounds".to_string(),
-                ));
-            }
-            let frequency = read_varint(postings, &mut posting_cursor, postings.len())?;
-            let first_position = match self.positions {
-                Some(positions) => read_varint(positions, &mut position_cursor, positions.len())?,
-                None => 0,
-            };
-            previous_document = document;
-            // Cannot overflow: each decoded posting is a distinct document
-            // below `documents`.
-            decoded += 1;
-            if decoded > frequency_limit {
-                return Err(Error::Corrupt(
-                    "posting count exceeds the lexicon frequency".to_string(),
-                ));
-            }
-            if document >= target {
-                current = Some((document, frequency, first_position));
-                break;
-            }
-        }
-        self.posting_cursor = posting_cursor;
-        self.position_cursor = position_cursor;
-        self.previous_document = previous_document;
-        self.decoded = decoded;
-        if current.is_some() {
-            self.current = current;
-            return Ok(());
-        }
-        self.validate_complete()
+        Ok(())
     }
 
-    /// Resumes a fresh cursor after the checkpoint's postings. The final
-    /// partition still validates the complete count from the restored total.
-    fn restore_checkpoint(&mut self, checkpoint: partition::TextSeekCheckpoint) {
-        debug_assert_eq!(self.decoded, 0);
-        let position_cursor = match (self.positions, checkpoint.position_cursor) {
-            (None, _) => 0,
-            (Some(_), Some(position_cursor)) => position_cursor,
-            (Some(_), None) => return,
-        };
-        self.posting_cursor = checkpoint.posting_cursor;
-        self.position_cursor = position_cursor;
-        self.previous_document = checkpoint.previous_document;
-        self.decoded = checkpoint.decoded;
-        self.current = None;
+    /// Resumes a fresh cursor after the checkpoint's postings.
+    fn restore_checkpoint(&mut self, checkpoint: &Checkpoint) {
+        debug_assert_eq!(self.postings.decoded(), 0);
+        self.postings.resume(checkpoint);
     }
 
     /// `advance_to`, first jumping to the last checkpoint before `target`.
     fn seek(&mut self, target: u32) -> Result<()> {
-        if self
-            .current
-            .is_some_and(|(document, _, _)| document >= target)
-        {
+        if self.current.is_some_and(|document| document >= target) {
             return Ok(());
         }
         if let Some(skips) = &self.skips {
@@ -1137,39 +1021,30 @@ impl<'a> TextAlternativeCursor<'a> {
             // full binary search was a cache miss. A target behind the floor
             // falls back to the full search.
             let floor = match self.skip_floor.checked_sub(1).map(|index| skips[index]) {
-                Some(entry) if entry.previous_id >= target => 0,
+                Some(entry) if entry.postings.id >= target => 0,
                 _ => self.skip_floor,
             };
-            let index = gallop_partition_point(skips, floor, |entry| entry.previous_id < target);
+            let index = gallop_partition_point(skips, floor, |entry| entry.postings.id < target);
             self.skip_floor = index;
-            if let Some(entry) = index.checked_sub(1).map(|index| skips[index])
-                && entry.decoded > self.decoded
-                && let (Ok(posting_cursor), Ok(first_cursor)) = (
-                    usize::try_from(entry.posting_cursor),
-                    usize::try_from(entry.first_cursor),
-                )
-            {
-                self.posting_cursor = posting_cursor;
-                if self.positions.is_some() {
-                    self.position_cursor = first_cursor;
-                }
-                self.previous_document = entry.previous_id;
-                self.decoded = entry.decoded;
-                self.current = None;
+            if let Some(entry) = index.checked_sub(1).and_then(|index| skips.get(index)) {
+                self.postings.resume(&entry.postings);
             }
         }
         self.advance_to(target)
     }
 
-    fn contribution(&self, length_norm: f32) -> Option<DocMatch> {
-        let (document, frequency, first_position) = self.current?;
+    /// The score of `document`, which must be the current one.
+    fn contribution(&mut self, document: u32, length_norm: f32) -> Result<DocMatch> {
+        debug_assert_eq!(self.current, Some(document));
         let fields = self.alternative.fields;
-        let score = bm25_with_length_norm(frequency, length_norm)
+        let score = bm25_with_length_norm(self.postings.frequency()?, length_norm)
             * self.idf
             * TEXT_QUERY_WEIGHT
-            * token_position_multiplier(first_position, fields.prioritize_position)
+            * self
+                .postings
+                .position_multiplier(fields.prioritize_position)?
             * self.alternative.score_multiplier;
-        Some(DocMatch::with_exact_mask(
+        Ok(DocMatch::with_exact_mask(
             document,
             score,
             true,
@@ -1178,36 +1053,16 @@ impl<'a> TextAlternativeCursor<'a> {
     }
 
     fn consume_current(&mut self) -> Result<()> {
-        let Some((document, _, _)) = self.current else {
-            return Ok(());
-        };
-        self.current = None;
-        if let Some(next) = document.checked_add(1) {
-            self.advance_to(next)
-        } else {
-            self.validate_complete()
+        if self.current.is_some() {
+            self.current = self.postings.next()?;
         }
+        Ok(())
     }
 
+    /// Reads the rest of the list, which checks it.
     fn finish(&mut self) -> Result<()> {
         self.current = None;
-        while self.posting_cursor < self.postings.len() {
-            self.advance_to(self.previous_document.saturating_add(1))?;
-            self.current = None;
-        }
-        self.validate_complete()
-    }
-
-    fn validate_complete(&self) -> Result<()> {
-        if self.decoded != self.alternative.entry.text_frequency
-            || self
-                .positions
-                .is_some_and(|positions| self.position_cursor != positions.len())
-        {
-            return Err(Error::Corrupt(
-                "text posting/position count does not match lexicon".to_string(),
-            ));
-        }
+        while self.postings.next()?.is_some() {}
         Ok(())
     }
 }
@@ -1232,10 +1087,10 @@ impl<'a> StreamingTermPlan<'a> {
         self.current_document
     }
 
-    fn restore_checkpoints(&mut self, checkpoints: &HashMap<u32, partition::TextSeekCheckpoint>) {
+    fn restore_checkpoints(&mut self, checkpoints: &HashMap<u32, Checkpoint>) {
         for cursor in &mut self.text {
             if let Some(checkpoint) = checkpoints.get(&cursor.alternative.entry.term) {
-                cursor.restore_checkpoint(*checkpoint);
+                cursor.restore_checkpoint(checkpoint);
             }
         }
     }
@@ -1301,9 +1156,7 @@ impl<'a> StreamingTermPlan<'a> {
             active_text &= active_text - 1;
             let cursor = &mut self.text[index];
             debug_assert_eq!(cursor.current_document(), Some(document));
-            if let Some(contribution) = cursor.contribution(length_norm) {
-                merge_plan_contribution(&mut combined, contribution);
-            }
+            merge_plan_contribution(&mut combined, cursor.contribution(document, length_norm)?);
             cursor.consume_current()?;
         }
         if self.title.current_document() == Some(document) {

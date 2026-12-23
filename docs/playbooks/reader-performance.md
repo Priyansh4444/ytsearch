@@ -31,6 +31,8 @@ benchmark cases produce through the real API. After changing
 `scripts/benchmark-search-cases.tsv` or how `youtube_search_client` builds
 reader URLs, regenerate that file with `scripts/perf/reader-capture-requests.sh`.
 
+To compare two index formats, set `RAW_INDEX_B=<dir>` for the second reader.
+
 Judge changes by `cycles` and `instructions` from `reader-ab.sh`, not wall
 time: with both readers pinned to the P-cores, an A/A run agrees within about
 1% on counters but varies about 4% on wall time.
@@ -84,6 +86,22 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
   it rather than debugging the change.
 
 ## Facts
+
+Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
+index:
+
+- Decoding a posting list is limited by branch prediction, not by bytes read. A
+  frequency flag inside the ID distance added 187 million mispredictions (11%
+  more cycles). Making it branchless was still 6 to 8% slower, because each
+  posting then waits for the one before. Separate ID and frequency streams won.
+- A cursor must stay in registers: inline the hot path, and pass the cursor by
+  value to the cold one.
+- Measure on production's CPU. A laptop showed schema 10 level with schema 9; a
+  Fly machine showed it 9% slower. Scoring waited for each line's token count,
+  read from a 118 MB table. A 10 MB column of its own fits the L3 cache and won
+  nearly all of it back.
+- Loading a 112 KB zstd dictionary costs 0.4 ms, mostly in page faults. Keep
+  decompressors in a pool instead of making one per request.
 
 Measured 2026-12-22 on the Fly canary (shared-cpu-4x, 2 GiB, the 8.1M-document
 schema-9 index), 330 requests, three readers interleaved, all responses equal:

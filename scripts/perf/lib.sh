@@ -9,7 +9,7 @@ PERF_KEY=perf-local
 PERF_PIDS=()
 PERF_WORKTREES=()
 
-# The full-size schema-9 index. It lives in the main checkout, which linked
+# The full-size index. It lives in the main checkout, which linked
 # worktrees reach through git's common directory.
 perf_index() {
   if [ -n "${RAW_INDEX:-}" ]; then
@@ -80,7 +80,7 @@ perf_start_reader() {
   local binary=$1 port=$2 cpus=$3 log=$4 index
   index="$(perf_index)"
   if [ ! -f "$index/manifest.json" ]; then
-    echo "No index at $index; set RAW_INDEX to a schema-9 generation." >&2
+    echo "No index at $index; set RAW_INDEX to a generation." >&2
     exit 1
   fi
   : >"$log"

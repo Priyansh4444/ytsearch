@@ -34,34 +34,10 @@ fn text_streams<'a>(engine: &'a RawSearchEngine, term: &str) -> skips::Positione
         .lookup(term)
         .expect("lookup")
         .expect("term");
-    let full = &engine.inner.full_positions;
-    skips::PositionedStreams {
-        postings: engine
-            .postings_range(entry.text_offset, entry.text_length)
-            .expect("postings"),
-        first_positions: engine
-            .inner
-            .positions
-            .range(entry.term, IndexedField::Text)
-            .expect("first positions"),
-        remaining_positions: full
-            .range(entry.term, IndexedField::Text)
-            .expect("remaining"),
-        expected: entry.text_frequency,
-    }
-}
-
-fn cursor<'a>(
-    streams: skips::PositionedStreams<'a>,
-    skips: Option<Arc<[skips::SkipEntry]>>,
-) -> PositionedPostingCursor<'a> {
-    PositionedPostingCursor::new(
-        streams.postings,
-        streams.first_positions,
-        streams.remaining_positions,
-        streams.expected,
-        skips,
-    )
+    engine
+        .inner
+        .positioned_streams(entry, IndexedField::Text)
+        .expect("streams")
 }
 
 fn walk(mut cursor: PositionedPostingCursor<'_>, targets: &[u32]) -> Vec<(u32, Vec<u32>)> {
@@ -86,15 +62,15 @@ fn walk(mut cursor: PositionedPostingCursor<'_>, targets: &[u32]) -> Vec<(u32, V
 fn checkpoints_record_the_state_after_each_interval() {
     let (_root, engine) = skip_fixture();
     let streams = text_streams(&engine, "the");
-    assert_eq!(streams.expected, 200);
+    assert_eq!(streams.postings.len, 200);
     let entries = skips::build_skip_entries(streams, 3).expect("skips");
     assert_eq!(entries.len(), 66);
 
-    let mut reference = cursor(streams, None);
+    let mut reference = PositionedPostingCursor::new(streams, None);
     let mut positions = Vec::new();
     let mut next = 0;
     for entry in entries.iter() {
-        while reference.decoded < entry.decoded {
+        while reference.postings.decoded() < entry.postings.decoded {
             let id = reference
                 .next_at_least(next, &mut positions)
                 .expect("decode")
@@ -115,8 +91,11 @@ fn seeks_through_checkpoints_match_the_full_walk() {
         for start in [0, 1, 4, 100] {
             let targets = (start..220).step_by(stride).collect::<Vec<u32>>();
             assert_eq!(
-                walk(cursor(streams, Some(Arc::clone(&entries))), &targets),
-                walk(cursor(streams, None), &targets),
+                walk(
+                    PositionedPostingCursor::new(streams, Some(Arc::clone(&entries))),
+                    &targets
+                ),
+                walk(PositionedPostingCursor::new(streams, None), &targets),
                 "stride={stride} start={start}"
             );
         }
@@ -127,7 +106,7 @@ fn seeks_through_checkpoints_match_the_full_walk() {
 fn short_lists_walk_without_checkpoints() {
     let (_root, engine) = skip_fixture();
     let streams = text_streams(&engine, "end");
-    assert!(streams.expected < skips::SKIP_MIN_POSTINGS);
+    assert!(streams.postings.len < skips::SKIP_MIN_POSTINGS);
     let directory = skips::SkipDirectory::default();
     assert!(
         directory

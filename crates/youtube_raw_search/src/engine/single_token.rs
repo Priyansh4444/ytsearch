@@ -206,12 +206,7 @@ impl RawSearchEngine {
     ) -> Result<bool> {
         let mut videos = HashSet::with_capacity(threshold);
         for candidate in matches {
-            videos.insert(
-                self.inner
-                    .metadata
-                    .search_document(candidate.document())?
-                    .video,
-            );
+            videos.insert(self.inner.metadata.document(candidate.document())?.video);
             if videos.len() >= threshold {
                 return Ok(true);
             }
