@@ -111,32 +111,68 @@ pub(super) fn prepare_workspace(
     Ok(Workspace::Build)
 }
 
+/// Call only once the reader is known to accept this worker's format.
 pub(super) fn recover_cleanup_and_list_completed_jobs(
     root: &Path,
 ) -> Result<Vec<String>, CliError> {
-    let mut jobs = Vec::new();
+    let mut workspaces = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if entry.file_type()?.is_dir()
-            && name
-                .to_str()
-                .and_then(|name| name.strip_prefix(".reclaim-"))
-                .is_some_and(crate::is_publication_job_id)
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name
+            .strip_prefix(".reclaim-")
+            .is_some_and(crate::is_publication_job_id)
         {
             fs::remove_dir_all(entry.path())?;
             fs::File::open(root)?.sync_all()?;
-            continue;
+        } else if crate::is_publication_job_id(&name) {
+            workspaces.push(name);
         }
-        if !entry.file_type()?.is_dir() || !name.to_str().is_some_and(crate::is_publication_job_id)
-        {
-            continue;
-        }
-        if entry.path().join(RECEIPT).try_exists()? {
-            jobs.push(name.to_string_lossy().into_owned());
+    }
+    let mut jobs = Vec::new();
+    for job_id in workspaces {
+        let path = root.join(&job_id);
+        if is_of_another_format(&path)? {
+            println!("Removing Raw build {job_id}: its format is no longer published");
+            reclaim(root, &job_id)?;
+        } else if path.join(RECEIPT).try_exists()? {
+            jobs.push(job_id);
         }
     }
     Ok(jobs)
+}
+
+/// A build left behind by a release that published another format. The reader
+/// has retired its job and the mutation store still holds its input, so it only
+/// takes the space the next build needs.
+fn is_of_another_format(workspace: &Path) -> Result<bool, CliError> {
+    let inputs = workspace.join(INPUTS);
+    if !inputs.try_exists()? {
+        return Ok(false);
+    }
+    let built_for = read_receipt(&inputs, "invalid publication inputs")?.compatibility;
+    Ok(built_for.generation_format != youtube_raw_search::RAW_GENERATION_FORMAT)
+}
+
+/// Removes a workspace in two steps, so that an interruption leaves a name the
+/// next run recognizes.
+fn reclaim(root: &Path, job_id: &str) -> Result<(), CliError> {
+    let reclaim = root.join(format!(".reclaim-{job_id}"));
+    if fs::symlink_metadata(&reclaim).is_ok() {
+        return Err(CliError::Message(
+            "publication cleanup destination already exists; retry cleanup".into(),
+        ));
+    }
+    fs::rename(root.join(job_id), &reclaim)?;
+    fs::File::open(root)?.sync_all()?;
+    fs::remove_dir_all(&reclaim)?;
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
 }
 
 pub(super) fn cleanup_activated_build(
@@ -162,17 +198,7 @@ pub(super) fn cleanup_activated_build(
     if receipt != Receipt::for_job(confirmed, manifest_hash(&path)?) {
         return Ok(());
     }
-    let reclaim = root.join(format!(".reclaim-{}", receipt.job_id));
-    if fs::symlink_metadata(&reclaim).is_ok() {
-        return Err(CliError::Message(
-            "publication cleanup destination already exists; retry cleanup".into(),
-        ));
-    }
-    fs::rename(&path, &reclaim)?;
-    fs::File::open(root)?.sync_all()?;
-    fs::remove_dir_all(&reclaim)?;
-    fs::File::open(root)?.sync_all()?;
-    Ok(())
+    reclaim(root, &receipt.job_id)
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -558,5 +584,37 @@ mod tests {
             Workspace::Build
         ));
         assert!(old.exists());
+    }
+
+    /// On 2026-12-23 a verified schema-9 build of 4.4 GB was waiting on the
+    /// worker when schema 10 was about to be deployed.
+    #[test]
+    fn a_build_of_another_format_makes_room_for_the_next() {
+        let (_root, current, _) = fixture();
+        let parent = tempfile::tempdir().unwrap();
+        let mut verified = current.clone();
+        verified.job_id = "00000000000000000001-0123456789abcdef".into();
+        verified.compatibility.generation_format = "raw-index-schema-9-v1".into();
+        let mut interrupted = verified.clone();
+        interrupted.job_id = "00000000000000000002-0123456789abcdef".into();
+        for job in [&current, &verified, &interrupted] {
+            let workspace = parent.path().join(&job.job_id);
+            prepare_workspace(&workspace, job).unwrap();
+            fs::create_dir(workspace.join("generation")).unwrap();
+            fs::write(workspace.join("generation/manifest.json"), b"{}").unwrap();
+        }
+        for job in [&current, &verified] {
+            record_verified_build(&parent.path().join(&job.job_id), job).unwrap();
+        }
+        let unrelated = parent.path().join("00000000000000000003-0123456789abcdef");
+        fs::create_dir(&unrelated).unwrap();
+
+        assert_eq!(
+            recover_cleanup_and_list_completed_jobs(parent.path()).unwrap(),
+            [current.job_id.as_str()]
+        );
+        assert!(parent.path().join(&current.job_id).join(RECEIPT).exists());
+        assert!(unrelated.exists());
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 2);
     }
 }

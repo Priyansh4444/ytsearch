@@ -150,13 +150,19 @@ grep -q 'deploy matching reader and worker' "$work/publish.log" || fail "$(cat "
 start_reader "$old" || fail 'old reader'
 if publish "$new"; then fail 'the new worker published to the old reader'; fi
 grep -q 'deploy matching reader and worker' "$work/publish.log" || fail "$(cat "$work/publish.log")"
-# Left behind for the new reader to retire: a job of the old format.
+# Left behind for the new release: a job that the reader retires, and the build
+# of it, which the worker verified but could not upload.
 admin POST publications/prepare '{"publication_api_version":1}' >/dev/null || fail 'prepare'
-[ -f "$state/work/remote-publication/job.json" ] || fail 'no job was persisted'
+job=$(jq -r .job_id "$state/work/remote-publication/job.json")
+rm -r "$state/work/remote-publication/jobs/$job/generation"
+touch "$state/work/remote-publication/jobs/$job/generation"
+if publish "$old"; then fail 'the upload was meant to fail'; fi
+[ -f "$work/builder/$job/verified-build.json" ] || fail 'no verified build was left behind'
 
 step '4 the new release publishes over it'
 start_reader "$new" || fail 'new reader with an old job'
 publish "$new" || fail "$(cat "$work/publish.log")"
+[ ! -e "$work/builder/$job" ] || fail 'the old build still takes space'
 new_schema=$(schema)
 [ "$new_schema" != "$old_schema" ] || fail 'both releases publish the same schema'
 answers >"$work/two"

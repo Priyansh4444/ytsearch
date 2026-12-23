@@ -84,6 +84,7 @@ through an activation in production: activation holds two generations open.
 | New reader, old worker | The worker stops before it builds: `deploy matching reader and worker`. Mutations wait. | rehearsed 3 |
 | Old reader, new worker | The same | rehearsed 3 |
 | A job of the old format was left behind | It is retired. Its snapshot came from the store, so nothing is lost. | rehearsed 4 |
+| A build of the old format was left on the worker, verified or not | The worker removes it before it checks for free space. Nothing else would, and the 4.4 GB would keep every later build below the 8 GB it needs. | rehearsed 4, test |
 | The reader restarts during a build | The active generation serves and the build is started again | rehearsed 6 |
 | It stopped after moving a generation into place, before activating it | The retry finds the files there, checks them and activates them | test |
 | The same, but the retry was built by another release | The unserved directory is replaced | test |
@@ -105,9 +106,10 @@ redeploying it is not enough.
 2. On the reader's Machine, run
    `scripts/raw-generation-rollback.sh restore "$RAW_SEARCH_STATE_DIRECTORY"`.
    The running reader keeps serving what it has open.
-3. Deploy the old reader, then the old worker. Searches answer as of `keep`
-   until the next publication, which includes every mutation made since
-   (rehearsed 7 and 8).
+3. Deploy the old reader, then the old worker. The old worker does not remove a
+   schema-10 build left under `RAW_PUBLICATION_WORK_DIRECTORY`; delete it by hand
+   if one is there. Searches answer as of `keep` until the next publication,
+   which includes every mutation made since (rehearsed 7 and 8).
 
 `restore` can be run again after an interruption at any point. It moves newer
 generations to `rolled-back/` instead of deleting them. The new release can take
