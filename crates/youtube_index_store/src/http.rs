@@ -86,10 +86,13 @@ impl RawIndexAdminClient {
                 "raw admin URL must use http or https".to_string(),
             ));
         }
-        let client = Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .map_err(map_http)?;
+        let client = Client::builder().timeout(config.timeout);
+        // Before the reader takes an upload it rehashes its own copy of that
+        // file, and a large one keeps the sender waiting past reqwest's default
+        // of 30 seconds. Every request has a timeout of its own.
+        #[cfg(target_os = "linux")]
+        let client = client.tcp_user_timeout(None);
+        let client = client.build().map_err(map_http)?;
         Ok(Self {
             client,
             base_url,
