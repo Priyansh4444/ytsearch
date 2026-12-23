@@ -69,8 +69,25 @@ flyctl ssh console --app ytsearch-raw-production --machine d89303da029328 --comm
   "bash -c 'base64 -d <<<$(base64 -w0 scripts/raw-generation-rollback.sh) | bash -s -- keep \$RAW_SEARCH_STATE_DIRECTORY'"
 ```
 
-Keep the reader at its present size until a schema-10 generation has been
-through an activation in production: activation holds two generations open.
+Before rollout, record the current and candidate reader and worker image
+digests, the active generation and its schema, the retained generation from
+`keep`, and the time of the last successful publication. Verify the backup
+with the old reader in the migration rehearsal. The reduced index size is
+an on-disk measurement, not a memory measurement.
+
+Keep the reader at its present size and retain its current swap configuration
+through the first schema-10 activation: activation holds two generations open.
+Use the [publication release gate](operations/raw-publication-release.md) on an
+isolated production-sized corpus with the exact candidate reader and builder
+overlays. Record activation RSS, cgroup memory (including swap accounting),
+OOM events and disk high-water usage in addition to search parity. A passing
+self-host image build is not evidence for the production overlay.
+
+After promoting the verified reader image, follow the release guide's hybrid
+configuration check: keep any temporary config-permission workaround until the
+fixed overlay is active, and then verify the returned search mode is hybrid,
+not just HTTP success. Confirm a new publication finishes and the active
+generation advances before treating the migration as complete.
 
 ### Every state it can meet
 
@@ -111,12 +128,21 @@ redeploying it is not enough.
    if one is there. Searches answer as of `keep` until the next publication,
    which includes every mutation made since (rehearsed 7 and 8).
 
+Search readiness and publication freshness are separate rollback checks.
+A rollback worker built before the 2026-12-23 publication transport fix may
+again stop uploads after 30 seconds without progress, even while the old
+reader serves searches. Verify that the recovered worker actually publishes
+and the active generation advances. Rehearse any transport backport with
+the old schema before using it as a rollback artifact. Do not retire the kept
+generation solely on a green search health check.
+
 `restore` can be run again after an interruption at any point. It moves newer
 generations to `rolled-back/` instead of deleting them. The new release can take
 over again afterwards (rehearsed 9).
 
 ### Afterwards
 
-Once schema 10 has served for a week, delete `kept-generation` and
+Once schema 10 has served for a week, with successful publications and the
+rollback checks documented above verified, delete `kept-generation` and
 `rolled-back`. Once the base index in the image is rebuilt as schema 10, delete
 the readers for schemas 6 to 9.
