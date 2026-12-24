@@ -41,7 +41,7 @@ validate_request_id() {
 }
 
 list_pending_json() {
-  api_request GET "/api/index-requests?limit=1000"
+  api_request GET "/api/index-requests?limit=1000&view=pending"
 }
 
 print_pending() {

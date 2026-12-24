@@ -471,7 +471,7 @@ PY
 }
 
 pull_queue_tsv() {
-  if ! queue_body="$(queue_request GET "/api/index-requests?limit=1000")"; then
+  if ! queue_body="$(queue_request GET "/api/index-requests?limit=1000&view=raw_work")"; then
     echo "cloud-queue-indexer: queue request failed" >&2
     return 1
   fi

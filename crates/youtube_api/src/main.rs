@@ -20,7 +20,9 @@ use channel_images::{
     is_allowed_youtube_image_url, is_valid_channel_id, resized_youtube_image_url,
 };
 use creator_list::CreatorList;
-use index_queue::{IndexActivity, IndexQueue, IndexQueueItem, new_index_request_id};
+use index_queue::{
+    IndexActivity, IndexQueue, IndexQueueItem, IndexQueueView, new_index_request_id,
+};
 use rate_limit::RateLimiter;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -157,6 +159,8 @@ struct IndexQueueResponse {
 #[derive(Debug, Deserialize)]
 struct IndexQueueParams {
     limit: Option<usize>,
+    #[serde(default)]
+    view: IndexQueueView,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1099,7 +1103,7 @@ async fn list_index_requests(
     state.index_queue.authorize(&headers)?;
     let requests = state
         .index_queue
-        .list(params.limit.unwrap_or(100).clamp(1, 1000))
+        .list_view(params.view, params.limit.unwrap_or(100).clamp(1, 1000))
         .await?;
     Ok(no_store_json(IndexQueueListResponse { requests }))
 }

@@ -65,7 +65,9 @@ describe("dashboard approval password", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     const upstream = fetchMock.mock.calls[0]?.[0] as Request;
-    expect(upstream.url).toBe("https://queue.example.test/api/index-requests?limit=1000");
+    expect(upstream.url).toBe(
+      "https://queue.example.test/api/index-requests?limit=1000&view=pending",
+    );
     expect(upstream.headers.get("Authorization")).toBe("Bearer canonical-queue-token");
     expect(upstream.headers.has("x-index-queue-token")).toBe(false);
     expect([...upstream.headers.values()].join(" ")).not.toContain(
@@ -77,12 +79,14 @@ describe("dashboard approval password", () => {
     const fetchMock = vi.fn().mockResolvedValue(Response.json({ requests: [] }));
     vi.stubGlobal("fetch", fetchMock);
     const response = await fetchWorker(
-      dashboardRequest("/api/v1/dashboard/index-requests"),
+      dashboardRequest("/api/v1/dashboard/index-requests?view=all&limit=1"),
       testEnv({ ...secrets, INDEX_QUEUE_API_BASE_URL: "https://queue.example.test" }),
     );
     expect(response.status).toBe(200);
     const upstream = fetchMock.mock.calls[0]?.[0] as Request;
-    expect(upstream.url).toBe("https://queue.example.test/api/index-requests?limit=1000");
+    expect(upstream.url).toBe(
+      "https://queue.example.test/api/index-requests?limit=1000&view=pending",
+    );
     expect(upstream.headers.get("Authorization")).toBe("Bearer canonical-queue-token");
   });
 
