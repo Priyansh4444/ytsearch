@@ -31,6 +31,8 @@ benchmark cases produce through the real API. After changing
 `scripts/benchmark-search-cases.tsv` or how `youtube_search_client` builds
 reader URLs, regenerate that file with `scripts/perf/reader-capture-requests.sh`.
 
+To compare two index formats, set `RAW_INDEX_B=<dir>` for the second reader.
+
 Judge changes by `cycles` and `instructions` from `reader-ab.sh`, not wall
 time: with both readers pinned to the P-cores, an A/A run agrees within about
 1% on counters but varies about 4% on wall time.
@@ -50,10 +52,13 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Traps
 
-- **Direct Raw requests bypass creator aliases.** Use canonical `@t3dotgg`
-  in raw benchmarks. The API alias `@theo` produces empty scoped Raw results
-  and does not match returned canonical handles. Keep the fixture IDs and
-  snippet assertions intact when correcting a handle.
+- **Direct Raw requests bypass creator aliases.** The benchmark corpus stores
+  `@t3dotgg`. Production stored `@theo` on 2026-12-21. Check the handle on a
+  known video in the target index and compare both spellings through the
+  public API. An empty scoped Raw result can mean the handle differs. Keep
+  the original run. For a separate timing run, use temporary `CASES_FILE`
+  and `CONTRACT_FILE` copies with only that handle changed. Preserve the
+  expected IDs and snippet tokens, and report remaining ranking differences.
 - **The API caches responses.** The API asks the reader for
   `use_cache=true&cache_ttl=60`, and repeated `/api/search` calls are served from
   that cache in under 5 ms. Benchmark the reader directly with the captured
@@ -84,6 +89,40 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
   it rather than debugging the change.
 
 ## Facts
+
+Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
+index:
+
+- Decoding a posting list is limited by branch prediction, not by bytes read. A
+  frequency flag inside the ID distance added 187 million mispredictions (11%
+  more cycles). Making it branchless was still 6 to 8% slower, because each
+  posting then waits for the one before. Separate ID and frequency streams won.
+- A cursor must stay in registers: inline the hot path, and pass the cursor by
+  value to the cold one.
+- Measure on production's CPU. A laptop showed schema 10 level with schema 9; a
+  Fly machine showed it 9% slower. Scoring waited for each line's token count,
+  read from a 118 MB table. A 10 MB column of its own fits the L3 cache and won
+  nearly all of it back.
+- Loading a 112 KB zstd dictionary costs 0.4 ms, mostly in page faults. Keep
+  decompressors in a pool instead of making one per request.
+
+Measured 2026-12-22 on the Fly canary (shared-cpu-4x, 2 GiB, the 8.1M-document
+schema-9 index), 330 requests, three readers interleaved, all responses equal:
+CPU 0.72x, p50 10.8 to 7.1 ms, p90 41 to 22 ms, p99 unchanged at 54 ms (broad
+phrases such as `this is the end`); two copies of the baseline differed by 2%.
+The changes:
+
+- Broad totals count moments from one byte per document (`moments.rs`, 8 MB,
+  about 60 ms to plan) instead of a 24-byte record per match. Alone: CPU 0.90x.
+- A split pair such as `youknow` scores its shorter posting list and probes the
+  longer one at those documents, instead of scoring both lists in full.
+- Title probes find a video's targets by document range, without sorting them.
+- Field sorts select the page boundary instead of sorting every matched video.
+
+Fat LTO with one codegen unit gave nothing on top (CPU 0.903x against 0.896x),
+so the release profile stays as it is. Shared vCPUs throttle once their burst
+credit is spent, which inflated some queries 4x; interleave readers and compare
+ratios within one run, never times between runs.
 
 Measured 2026-12-18: a quoted query proves which term has the shortest match
 list, decodes that list, and probes the others at the surviving documents.
@@ -137,12 +176,7 @@ Measured 2026-10-01 to 2026-10-03:
   decoding), prefetching title targets in `decode_targeted_titles`, and
   prefetching both cache lines of a straddling record. Postings visit documents in
   ascending order with small gaps, which the hardware prefetcher already
-  follows. Software prefetch paid off only in the broad scan, whose bitset
-  order leaves irregular gaps.
-- The broad-scan loop is now bound by memory bandwidth, because exact broad totals
-  read every matched document's start time from `documents.meta` (24-byte
-  records). Further gains there need a format change, such as a compact
-  per-document start-time array, which is a schema decision.
+  follows.
 
 ## JavaScript
 

@@ -27,6 +27,7 @@ grep -Fq 'COPY --from=builder /build/target/release/youtube-raw-search /usr/loca
 grep -Fq 'COPY raw-search-entrypoint /usr/local/bin/raw-search-entrypoint' "$search_dockerfile"
 grep -Fq 'ENTRYPOINT ["raw-search-entrypoint"]' "$search_dockerfile"
 grep -Fq '/usr/local/bin/youtube-raw-search --help >/dev/null' "$search_dockerfile"
+grep -Fq 'gosu rawsearch test -r /opt/semantic/qdrant.yaml' "$search_dockerfile"
 
 repository="$tmp/repository"
 mkdir -p "$repository/.cargo" "$repository/crates/stub/src" "$repository/target/release" "$tmp/bin" \

@@ -10,9 +10,11 @@ import { gzipSync } from "node:zlib";
 // worker/fly-machine.ts) is about 97 KB of the bundle.
 // Raised from 235_000/52_000 for the pages agents read and shared clips: routing,
 // Markdown negotiation, the share page, the X embed and captions add about 30 KB raw.
+// Raised from 270_000/62_000 for the lease that puts the reader to sleep and
+// wakes it (7.5 KB raw, all of it worker/ code).
 const budgets = {
-  workerRawBytes: 270_000,
-  workerGzipBytes: 62_000,
+  workerRawBytes: 280_000,
+  workerGzipBytes: 64_000,
 };
 const outdir = mkdtempSync(join(tmpdir(), "ytsearch-worker-performance-"));
 const execFileAsync = promisify(execFile);

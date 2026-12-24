@@ -6,6 +6,7 @@ export default defineConfig({
     cloudflareTest({
       main: "./worker/index.ts",
       wrangler: { configPath: "./wrangler.jsonc" },
+      miniflare: { bindings: { FLYIO_TOKEN: "fly-token" } },
     }),
   ],
   test: {

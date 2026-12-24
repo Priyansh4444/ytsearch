@@ -7,7 +7,7 @@
 //! stream offsets after every `SKIP_INTERVAL` postings, so a seek decodes at
 //! most one interval. Checkpoints are built on first use of a term/field,
 //! with the same validation as a full walk, and bounded by a byte budget.
-//! A schema-9 generation stores transcript checkpoints in `accelerators.bin`;
+//! An accelerated generation stores transcript checkpoints in `accelerators.bin`;
 //! they are validated against the term's streams and used instead.
 
 use super::*;
@@ -18,17 +18,10 @@ const SKIP_INTERVAL: u32 = 64;
 pub(super) const SKIP_MIN_POSTINGS: u32 = 4_096;
 const SKIP_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Cursor state after `decoded` postings, all with IDs at most `previous_id`.
-///
-/// Stream offsets are `u32`, as in the accelerator sidecar, so an entry is
-/// 20 bytes instead of 32. A list whose streams outgrow `u32` gets no
-/// checkpoints and is walked in full.
+/// Where every stream of a list resumes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SkipEntry {
-    pub(super) previous_id: u32,
-    pub(super) decoded: u32,
-    pub(super) posting_cursor: u32,
-    pub(super) first_cursor: u32,
+    pub(super) postings: Checkpoint,
     pub(super) remaining_cursor: u32,
 }
 
@@ -67,7 +60,7 @@ impl SkipDirectory {
     ) -> Option<Arc<[SkipEntry]>> {
         let sidecar =
             sidecar.filter(|sidecar| field == IndexedField::Text && sidecar.contains(term));
-        if sidecar.is_none() && streams.expected < SKIP_MIN_POSTINGS {
+        if sidecar.is_none() && streams.postings.len < SKIP_MIN_POSTINGS {
             return None;
         }
         let slot = {
@@ -75,8 +68,8 @@ impl SkipDirectory {
             Arc::clone(slots.entry((term, field)).or_default())
         };
         slot.get_or_init(|| {
-            let estimate =
-                (streams.expected / SKIP_INTERVAL) as usize * std::mem::size_of::<SkipEntry>();
+            let estimate = widen(streams.postings.len / SKIP_INTERVAL)
+                .saturating_mul(std::mem::size_of::<SkipEntry>());
             let reserved = self
                 .bytes
                 .fetch_add(estimate, std::sync::atomic::Ordering::Relaxed);
@@ -114,10 +107,21 @@ impl SkipDirectory {
 
 #[derive(Clone, Copy)]
 pub(super) struct PositionedStreams<'a> {
-    pub(super) postings: &'a [u8],
-    pub(super) first_positions: &'a [u8],
+    pub(super) postings: PostingList<'a>,
     pub(super) remaining_positions: &'a [u8],
-    pub(super) expected: u32,
+}
+
+impl EngineInner {
+    pub(super) fn positioned_streams(
+        &self,
+        entry: TermEntry,
+        field: IndexedField,
+    ) -> Result<PositionedStreams<'_>> {
+        Ok(PositionedStreams {
+            postings: self.postings(entry, field)?,
+            remaining_positions: self.full_positions.range(entry.term, field)?,
+        })
+    }
 }
 
 /// Decodes a complete list with `PositionedPostingCursor`'s validation and
@@ -126,18 +130,19 @@ pub(super) fn build_skip_entries(
     streams: PositionedStreams<'_>,
     interval: u32,
 ) -> Result<Vec<SkipEntry>> {
-    let mut cursor = PositionedPostingCursor::new(
-        streams.postings,
-        streams.first_positions,
-        streams.remaining_positions,
-        streams.expected,
-        None,
-    );
-    let mut entries = Vec::with_capacity((streams.expected / interval.max(1)) as usize);
+    let mut cursor = PositionedPostingCursor::new(streams, None);
+    let mut entries = Vec::with_capacity(widen(
+        streams
+            .postings
+            .len
+            .checked_div(interval)
+            .unwrap_or_default(),
+    ));
     let mut scratch = Vec::new();
     let mut target = 0;
     loop {
-        if cursor.decoded > 0 && cursor.decoded.is_multiple_of(interval) {
+        let decoded = cursor.postings.decoded();
+        if decoded > 0 && decoded.is_multiple_of(interval) {
             entries.push(cursor.skip_entry()?);
         }
         let Some(id) = cursor.next_at_least(target, &mut scratch)? else {

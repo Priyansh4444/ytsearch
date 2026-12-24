@@ -70,6 +70,7 @@ jq -e '
   and .env.IDLE_GAP_FILL_STATE_FILE == "/var/lib/ytsearch/idle-gap-fill.cursor"
   and .env.IDLE_GAP_FILL_INTERVAL_SECONDS == "86400"
   and .env.ROUTINE_PUBLICATION_INTERVAL_SECONDS == "43200"
+  and .env.READER_WAKE_URL == "https://search.pronsh.dev/api/visits"
   and .env.RAW_LAST_PUBLICATION_FILE == "/var/lib/ytsearch/raw-publication.last-completed"
   and .env.RAW_PENDING_PUBLICATION_FILE == "/var/lib/ytsearch/raw-publication.pending"
   and .init.entrypoint == ["/bin/sh"]

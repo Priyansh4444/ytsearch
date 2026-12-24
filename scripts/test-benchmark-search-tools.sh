@@ -10,7 +10,19 @@ awk -F '\t' '
 jq -e '[.cases.react_global, .cases.fire_global, .cases.css_phrase_global, .cases.css_phrase_t3] |
   all(.[]; .top_handle == "@t3dotgg")' "$SCRIPT_DIR/benchmark-search-contract.json" >/dev/null
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+# The checks below are silent, and one failed on CI without a trace. Say how far
+# the publication runs got before their evidence is deleted.
+finish() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    printf 'benchmark search tooling tests failed with exit %s\n' "$status" >&2
+    find "$tmp" -path '*publication*' -type f \
+      \( -name '*evidence.json' -o -name '*summary.json' -o -name '*.stdout' \
+      -o -name '*.stderr' -o -name publish.log \) -exec tail -n 40 -v {} + >&2
+  fi
+  rm -rf "$tmp"
+}
+trap finish EXIT
 trap 'exit 130' INT TERM
 # The fake load workers' coverage measures how busy this machine is, not the
 # benchmark's logic (test-summarize-publication-load.sh covers the math); on a

@@ -85,6 +85,16 @@ env "${common_env[@]}" DETAILS=1 "$checker" > "$tmp/valid.out"
 grep -q 'exact_resources_ok=true ok=true$' "$tmp/valid.out"
 [[ "$(grep -c '^ytsearch-' "$tmp/valid.out")" == 5 ]]
 
+# The reader sleeps while nobody searches.
+readers="$tmp/apps/ytsearch-raw-production.json"
+cp "$readers" "$tmp/awake-readers.json"
+for state in suspended:true stopped:false; do
+  jq --arg state "${state%:*}" '.[0].state = $state' "$tmp/awake-readers.json" > "$readers"
+  env "${common_env[@]}" "$checker" > "$tmp/asleep.out" || true
+  grep -q "exact_resources_ok=${state#*:} ok=${state#*:}\$" "$tmp/asleep.out"
+done
+cp "$tmp/awake-readers.json" "$readers"
+
 jq 'map(if .id == "33333333333333" then
   .config.mounts[0].path = "/data" else . end)' \
   "$tmp/apps/ytsearch-indexer-raw-production.json" > "$tmp/indexer-drift.json"

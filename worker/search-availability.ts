@@ -40,15 +40,22 @@ export function searchAlwaysOn(env: AvailabilityEnvironment): boolean {
   return env.SEARCH_SCHEDULE_MODE === "always_on";
 }
 
+/** The reader sleeps while nobody uses it and wakes when somebody arrives. */
+export function readerOnDemand(env: AvailabilityEnvironment): boolean {
+  return env.SEARCH_SCHEDULE_MODE === "on_demand";
+}
+
 function schedulePolicy(env: AvailabilityEnvironment): SearchAvailability["schedule_policy"] {
   if (scheduleEnforced(env)) return "scheduled";
-  if (searchAlwaysOn(env)) return "always_on";
+  // Visitors can always search, so a sleeping reader is not theirs to know about.
+  if (searchAlwaysOn(env) || readerOnDemand(env)) return "always_on";
   return "observe";
 }
 
 export const searchAvailabilityEffect = (
   env: AvailabilityEnvironment,
   now = new Date(),
+  readerHealthy = rawSearchHealthyEffect(env),
 ): Effect.Effect<SearchAvailability> =>
   Effect.gen(function* () {
     const schedule = evaluateSearchSchedule(now);
@@ -64,7 +71,7 @@ export const searchAvailabilityEffect = (
       );
     }
 
-    const healthy = yield* rawSearchHealthyEffect(env);
+    const healthy = yield* readerHealthy;
     const status = healthy ? "ready" : schedule.phase === "open" ? "starting" : "degraded";
     return availability(status, healthy, enforced, policy, schedule);
   });
@@ -92,17 +99,28 @@ export function scheduledOfflineResponse(now = new Date()): Response {
 }
 
 export const rawSearchHealthyEffect = (env: AvailabilityEnvironment): Effect.Effect<boolean> =>
-  Effect.tryPromise({
-    try: (signal) =>
-      fetch(env.RAW_SEARCH_HEALTH_URL, {
-        headers: { Accept: "application/json" },
-        signal,
-      }),
-    catch: () => false,
-  }).pipe(
+  readerHealthEffect(env).pipe(Effect.map((response) => response?.ok ?? false));
+
+/** Undefined when the reader is unhealthy or too old to report it. */
+export const readerIdleSecondsEffect = (
+  env: AvailabilityEnvironment,
+): Effect.Effect<number | undefined> =>
+  readerHealthEffect(env).pipe(
+    Effect.flatMap((response) =>
+      response?.ok
+        ? Effect.tryPromise(() => response.json<{ idle_seconds?: unknown }>())
+        : Effect.succeed({ idle_seconds: undefined }),
+    ),
+    Effect.map(({ idle_seconds: idle }) => (typeof idle === "number" ? idle : undefined)),
+    Effect.catch(() => Effect.succeed(undefined)),
+  );
+
+const readerHealthEffect = (env: AvailabilityEnvironment): Effect.Effect<Response | undefined> =>
+  Effect.tryPromise((signal) =>
+    fetch(env.RAW_SEARCH_HEALTH_URL, { headers: { Accept: "application/json" }, signal }),
+  ).pipe(
     Effect.timeout("2 seconds"),
-    Effect.map((response) => response.ok),
-    Effect.catch(() => Effect.succeed(false)),
+    Effect.catch(() => Effect.succeed(undefined)),
   );
 
 function availability(

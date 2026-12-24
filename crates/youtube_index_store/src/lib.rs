@@ -130,8 +130,7 @@ pub struct RawGenerationUpload {
     pub manifest: RawGenerationManifest,
 }
 
-/// Files of a published schema-9 generation: schema 7 plus the accelerator
-/// sidecars. See `RAW_GENERATION_FORMAT`.
+/// Files of a published generation. See `RAW_GENERATION_FORMAT`.
 pub const RAW_GENERATION_FILES: [&str; 14] = [
     "channels.json",
     "videos.json",

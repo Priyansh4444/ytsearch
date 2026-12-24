@@ -45,7 +45,9 @@ flowchart LR
 
 The Worker owns `GET /api/availability`. Production runs
 `SEARCH_SCHEDULE_MODE=always_on` (`wrangler.jsonc`): a five-minute cron restarts
-a stopped Raw engine, and search is available around the clock.
+a stopped Raw engine, and search is available around the clock. In `on_demand` mode
+search is just as available, and the engine sleeps between visitors
+([Reader sleep](operations/reader-sleep.md)).
 
 The optional `enforce` mode evaluates Pacific time. It prewarms the engine before noon, allows searches from noon through
 midnight, stops the indexer first at close, then stops Raw on a later

@@ -70,20 +70,10 @@ fn merge_rejects_a_video_present_in_two_partitions() {
     assert!(partition::merge_disjoint_groups(&mut groups, second).is_err());
 }
 
-fn checkpoints_at(
-    engine: &RawSearchEngine,
-    split: u32,
-) -> HashMap<u32, partition::TextSeekCheckpoint> {
-    partition::text_seek_checkpoints(
-        &engine.inner.lexicon,
-        engine.inner.postings.bytes(),
-        &engine.inner.positions,
-        engine.inner.manifest.documents,
-        &[split],
-        0,
-    )
-    .expect("checkpoints")
-    .remove(0)
+fn checkpoints_at(engine: &RawSearchEngine, split: u32) -> HashMap<u32, Checkpoint> {
+    partition::text_seek_checkpoints(&engine.inner, &[split], 0)
+        .expect("checkpoints")
+        .remove(0)
 }
 
 #[test]
@@ -97,9 +87,8 @@ fn checkpoints_resume_exactly_where_decoding_stops() {
     // "the" occurs in text documents 0-4 before the split.
     let checkpoint = checkpoints[&entry.term];
     assert_eq!(checkpoint.decoded, 5);
-    assert_eq!(checkpoint.previous_document, 4);
-    assert!(checkpoint.position_cursor.is_some());
-    assert!(checkpoint.posting_cursor < entry.text_length);
+    assert_eq!(checkpoint.id, 4);
+    assert!(widen(checkpoint.posting_cursor) < entry.text_length);
 }
 
 fn grouped_response(
@@ -109,7 +98,7 @@ fn grouped_response(
     ranges: &[std::ops::Range<u32>],
     mut visit: impl FnMut(
         std::ops::Range<u32>,
-        &mut dyn FnMut(DocMatch, SearchDocumentRecord) -> Result<()>,
+        &mut dyn FnMut(DocMatch, DocumentRecord) -> Result<()>,
     ) -> Result<()>,
 ) -> Value {
     let hits_per_group = usize::from(params.group_limit.expect("group limit"));
@@ -212,15 +201,8 @@ fn multi_split_checkpoints_match_single_split_passes() {
     let (_root, engine) = interleaved_engine();
     let boundaries = partition::video_disjoint_boundaries(&engine.inner.videos);
     assert!(boundaries.len() >= 3);
-    let combined = partition::text_seek_checkpoints(
-        &engine.inner.lexicon,
-        engine.inner.postings.bytes(),
-        &engine.inner.positions,
-        engine.inner.manifest.documents,
-        &boundaries,
-        0,
-    )
-    .expect("combined checkpoints");
+    let combined = partition::text_seek_checkpoints(&engine.inner, &boundaries, 0)
+        .expect("combined checkpoints");
     for (boundary, checkpoints) in boundaries.iter().zip(&combined) {
         assert_eq!(
             *checkpoints,
@@ -236,15 +218,8 @@ fn many_way_partitioned_scans_match_the_whole_scan() {
     let documents = engine.inner.manifest.documents;
     let fields = query_fields(None, true).expect("query fields");
     let boundaries = partition::video_disjoint_boundaries(&engine.inner.videos);
-    let checkpoints = partition::text_seek_checkpoints(
-        &engine.inner.lexicon,
-        engine.inner.postings.bytes(),
-        &engine.inner.positions,
-        documents,
-        &boundaries,
-        0,
-    )
-    .expect("checkpoints");
+    let checkpoints =
+        partition::text_seek_checkpoints(&engine.inner, &boundaries, 0).expect("checkpoints");
     let starts = std::iter::once(0).chain(boundaries.iter().copied());
     let ends = boundaries.iter().copied().chain(std::iter::once(documents));
     let ranges = starts

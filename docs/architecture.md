@@ -22,7 +22,8 @@ A complete video replacement is one idempotent WAL operation. Publication
 streams the base corpus and mutations into a candidate, validates checksums and
 opens the candidate, atomically changes the active manifest, then swaps an
 `Arc<RawSearchEngine>` behind an `RwLock`. Queries never read a partially built
-generation.
+generation. [Index format](index-format.md) describes a generation's files and
+how to change their schema and go back.
 
 ## Crates
 
@@ -66,7 +67,8 @@ generation.
 - `src/search-resource.ts` represents idle, loading, success, and error as one
   discriminated state, preventing contradictory UI flags.
 - `src/components/` owns presentation and local interaction.
-- `worker/` owns same-origin proxying, queue wakeups, and scheduled Fly control;
+- `worker/` owns same-origin proxying, queue wakeups, and scheduled Fly control,
+  including [when the reader sleeps](operations/reader-sleep.md);
   this server-side boundary uses Effect v4 for typed asynchronous workflows.
 
 Solid 2 batches updates through the end of an event. The frontend uses

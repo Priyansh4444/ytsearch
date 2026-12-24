@@ -1,7 +1,7 @@
-//! Schema-9 build-time accelerators.
+//! Build-time accelerators.
 //!
-//! A schema-9 generation is a schema-7 generation plus two sidecars. Neither
-//! changes what a search returns; they only let the engine skip work.
+//! Two sidecars that change nothing a search returns; they only let the engine
+//! skip work.
 //!
 //! `accelerators.bin` holds, for each long transcript posting list, one
 //! entry per block of `block_postings` postings: the block's last document,
@@ -73,47 +73,38 @@ pub(super) fn score_factor(
         * token_position_multiplier(first_position, true)
 }
 
-/// Adds schema-9 accelerators to a schema-7 generation with production
+/// Adds the accelerators to a generation built without them, with production
 /// thresholds.
 pub fn accelerate_generation(index_path: &Path) -> Result<()> {
-    upgrade_to_schema_nine(index_path, AcceleratorConfig::PRODUCTION)
+    add_accelerators(index_path, AcceleratorConfig::PRODUCTION)
 }
 
-/// Turns a complete schema-7 generation into schema 9 by adding the
-/// sidecars and rewriting the manifest. Every schema-7 file is left as is,
-/// so a schema-9 generation answers exactly as its schema-7 source.
-pub(super) fn upgrade_to_schema_nine(index_path: &Path, config: AcceleratorConfig) -> Result<()> {
+/// Adds the sidecars and rewrites the manifest. Every other file is left as
+/// is, so the generation answers exactly as it did before.
+pub(super) fn add_accelerators(index_path: &Path, config: AcceleratorConfig) -> Result<()> {
     let manifest_path = index_path.join(MANIFEST_FILE);
     let mut manifest: Manifest =
         serde_json::from_reader(BufReader::new(File::open(&manifest_path)?))?;
-    if manifest.schema_version != 7 {
-        return Err(Error::Corrupt(format!(
-            "accelerators need a schema-7 generation, found schema {}",
-            manifest.schema_version
-        )));
+    if manifest.is_accelerated() {
+        return Err(Error::InvalidInput(
+            "the generation already has accelerators".to_string(),
+        ));
     }
     let engine = RawSearchEngine::open_newly_built(index_path)?;
     write_accelerators(&engine, index_path, config)?;
     super::plan_bounds::write_plan_bounds(&engine, index_path, config.plan_bounds)?;
     drop(engine);
-    for name in [
-        ACCELERATORS_FILE,
-        BITMAPS_FILE,
-        super::plan_bounds::PLAN_BOUNDS_FILE,
-    ] {
-        let path = index_path.join(name);
-        manifest.files.insert(
-            name.to_string(),
-            ManifestFile {
-                bytes: fs::metadata(&path)?.len(),
-                blake3: checksum_file(&path)?,
-            },
-        );
-    }
-    manifest.schema_version = 9;
-    // Replace the manifest atomically: a crash leaves the schema-7 manifest,
-    // which still validates (it ignores unlisted files), never a partial one.
-    let staged = index_path.join(format!("{MANIFEST_FILE}.schema9"));
+    manifest.files.append(&mut manifest_files(
+        index_path,
+        &[
+            ACCELERATORS_FILE,
+            BITMAPS_FILE,
+            super::plan_bounds::PLAN_BOUNDS_FILE,
+        ],
+    )?);
+    // Replace the manifest atomically: a crash leaves the one without
+    // accelerators, which still validates (it ignores unlisted files).
+    let staged = index_path.join(format!("{MANIFEST_FILE}.staged"));
     let mut output = ColdWriter::create(&staged)?;
     serde_json::to_writer_pretty(&mut output, &manifest)?;
     output.finish()?;
@@ -142,11 +133,11 @@ fn write_accelerators(
     let payload_start =
         HEADER_BYTES + ACCELERATOR_PARAMETER_BYTES + entries.len() * ACCELERATOR_DIRECTORY_BYTES;
     for entry in &entries {
-        let streams = text_streams(engine, *entry)?;
-        let blocks = block_bounds(engine, streams, config.block_postings)?;
+        let streams = inner.positioned_streams(*entry, IndexedField::Text)?;
+        let blocks = block_bounds(engine, streams.postings, config.block_postings)?;
         let checkpoints = build_skip_entries(streams, config.block_postings)?
             .into_iter()
-            .filter(|checkpoint| checkpoint.decoded < entry.text_frequency)
+            .filter(|checkpoint| checkpoint.postings.decoded < entry.text_frequency)
             .collect::<Vec<_>>();
         if checkpoints.len() + 1 != blocks.len() {
             return Err(Error::Corrupt(
@@ -166,10 +157,10 @@ fn write_accelerators(
         }
         for checkpoint in &checkpoints {
             for value in [
-                checkpoint.previous_id,
-                checkpoint.decoded,
-                checkpoint.posting_cursor,
-                checkpoint.first_cursor,
+                checkpoint.postings.id,
+                checkpoint.postings.decoded,
+                checkpoint.postings.posting_cursor,
+                checkpoint.postings.first_cursor,
                 checkpoint.remaining_cursor,
             ] {
                 payload.extend_from_slice(&value.to_le_bytes());
@@ -241,19 +232,13 @@ fn write_bitmaps(
     let mut directory = Vec::with_capacity(selected.len() * BITMAP_DIRECTORY_BYTES);
     let mut payload = Vec::new();
     for (entry, field) in selected {
-        let (offset, length, universe) = match field {
-            IndexedField::Text => (entry.text_offset, entry.text_length, documents),
-            IndexedField::Title => (entry.title_offset, entry.title_length, videos),
+        let universe = match field {
+            IndexedField::Text => documents,
+            IndexedField::Title => videos,
         };
         let mut words = vec![0_u64; (universe as usize).div_ceil(64)];
-        let bytes = engine.postings_range(offset, length)?;
-        let (mut cursor, mut id) = (0, 0_u32);
-        while cursor < bytes.len() {
-            id = id
-                .checked_add(read_varint(bytes, &mut cursor, bytes.len())?)
-                .filter(|id| *id < universe)
-                .ok_or_else(|| Error::Corrupt("bitmap posting is out of bounds".to_string()))?;
-            read_varint(bytes, &mut cursor, bytes.len())?;
+        let mut postings = engine.inner.postings(entry, field)?.cursor();
+        while let Some(id) = postings.next()? {
             words[(id / 64) as usize] |= 1 << (id % 64);
         }
         let position = u64::try_from(payload_start + payload.len())
@@ -281,87 +266,47 @@ fn write_bitmaps(
     Ok(file.finish()?)
 }
 
-/// Whether a stored offset points past the end of its stream.
-fn beyond(offset: u32, stream: &[u8]) -> bool {
-    !usize::try_from(offset).is_ok_and(|offset| offset <= stream.len())
-}
-
 fn u32_len(value: usize) -> Result<u32> {
     u32::try_from(value).map_err(|_| Error::Corrupt("accelerator value exceeds u32".to_string()))
-}
-
-pub(super) fn text_streams(
-    engine: &RawSearchEngine,
-    entry: TermEntry,
-) -> Result<PositionedStreams<'_>> {
-    Ok(PositionedStreams {
-        postings: engine.postings_range(entry.text_offset, entry.text_length)?,
-        first_positions: engine
-            .inner
-            .positions
-            .range(entry.term, IndexedField::Text)?,
-        remaining_positions: engine
-            .inner
-            .full_positions
-            .range(entry.term, IndexedField::Text)?,
-        expected: entry.text_frequency,
-    })
 }
 
 /// Decodes one list and records each block's last document and maximum
 /// score factor, with the same validation as the posting cursors.
 fn block_bounds(
     engine: &RawSearchEngine,
-    streams: PositionedStreams<'_>,
+    postings: PostingList<'_>,
     block_postings: u32,
 ) -> Result<Vec<BlockBound>> {
     let average = engine.inner.manifest.average_document_tokens;
-    let documents = engine.inner.manifest.documents;
-    let (postings, first_positions) = (streams.postings, streams.first_positions);
-    let (mut cursor, mut first_cursor) = (0, 0);
-    let (mut document, mut decoded) = (0_u32, 0_u32);
     let mut blocks = Vec::new();
     let mut current: Option<BlockBound> = None;
-    while cursor < postings.len() {
-        let delta = read_varint(postings, &mut cursor, postings.len())?;
-        if decoded > 0 && delta == 0 {
-            return Err(Error::Corrupt(
-                "posting identifiers must be strictly increasing".to_string(),
-            ));
-        }
-        document = document
-            .checked_add(delta)
-            .filter(|document| *document < documents)
-            .ok_or_else(|| Error::Corrupt("text posting document is out of bounds".to_string()))?;
-        let frequency = read_varint(postings, &mut cursor, postings.len())?;
-        let first_position =
-            read_varint(first_positions, &mut first_cursor, first_positions.len())?;
-        let tokens = engine.inner.metadata.search_document(document)?.tokens;
-        let factor = score_factor(frequency, tokens, average, first_position);
+    let mut postings = postings.cursor();
+    while let Some(document) = postings.next()? {
+        let tokens = engine.inner.metadata.document_tokens(document)?;
+        let factor = score_factor(
+            postings.frequency()?,
+            tokens,
+            average,
+            postings.first_position()?,
+        );
         let block = current.get_or_insert(BlockBound {
             last_document: document,
             max_factor: factor,
         });
         block.last_document = document;
         block.max_factor = block.max_factor.max(factor);
-        decoded += 1;
-        if decoded.is_multiple_of(block_postings) {
+        if postings.decoded().is_multiple_of(block_postings) {
             blocks.extend(current.take());
         }
     }
     blocks.extend(current.take());
-    if decoded != streams.expected || first_cursor != first_positions.len() {
-        return Err(Error::Corrupt(
-            "accelerator posting count does not match lexicon".to_string(),
-        ));
-    }
     Ok(blocks)
 }
 
 /// Validated view of `accelerators.bin`.
 pub(super) struct Accelerators {
     file: MappedFile,
-    block_postings: u32,
+    pub(super) block_postings: u32,
     /// Sorted by term: (term, blocks, postings, payload offset).
     directory: Vec<(u32, u32, u32, usize)>,
 }
@@ -466,7 +411,7 @@ impl Accelerators {
         let Some((blocks, postings, offset)) = self.entry(term) else {
             return Ok(None);
         };
-        if postings != streams.expected {
+        if postings != streams.postings.len {
             return Err(Error::Corrupt(
                 "accelerator posting count does not match lexicon".to_string(),
             ));
@@ -482,32 +427,27 @@ impl Accelerators {
                 *field = read_u32(bytes, field_at)?;
                 field_at = field_at.saturating_add(4);
             }
-            let [
-                previous_id,
-                decoded,
-                posting_cursor,
-                first_cursor,
-                remaining_cursor,
-            ] = fields;
+            let [id, decoded, posting_cursor, first_cursor, remaining_cursor] = fields;
             let entry = SkipEntry {
-                previous_id,
-                decoded,
-                posting_cursor,
-                first_cursor,
+                postings: Checkpoint {
+                    id,
+                    decoded,
+                    posting_cursor,
+                    first_cursor,
+                },
                 remaining_cursor,
             };
             let expected_decoded = (index as u32 + 1) * self.block_postings;
             let monotonic = entries.last().is_none_or(|previous| {
-                previous.previous_id < entry.previous_id
-                    && previous.posting_cursor < entry.posting_cursor
-                    && previous.first_cursor < entry.first_cursor
-                    && previous.remaining_cursor <= entry.remaining_cursor
+                previous.postings.id < id
+                    && previous.postings.posting_cursor < posting_cursor
+                    && previous.postings.first_cursor < first_cursor
+                    && previous.remaining_cursor <= remaining_cursor
             });
-            if entry.decoded != expected_decoded
+            if decoded != expected_decoded
                 || !monotonic
-                || beyond(entry.posting_cursor, streams.postings)
-                || beyond(entry.first_cursor, streams.first_positions)
-                || beyond(entry.remaining_cursor, streams.remaining_positions)
+                || !streams.postings.contains(&entry.postings)
+                || widen(remaining_cursor) > streams.remaining_positions.len()
             {
                 return Err(Error::Corrupt(
                     "accelerator checkpoints are invalid".to_string(),

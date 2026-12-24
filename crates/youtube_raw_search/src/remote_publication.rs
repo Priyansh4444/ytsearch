@@ -26,7 +26,7 @@ pub(crate) type RemoteJobResponse = RawPublicationJob;
 
 const BACKEND: &str = "raw";
 const STATE_VERSION: u8 = 1;
-const GENERATION_SCHEMA_VERSION: u8 = 9;
+const GENERATION_SCHEMA_VERSION: u8 = 10;
 const STATE_FILE: &str = "job.json";
 const SNAPSHOT_FILE: &str = "mutations.sqlite3";
 const GENERATION_DIRECTORY: &str = "generation";
@@ -38,9 +38,9 @@ const MAX_GENERATION_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MIN_FREE_AFTER_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const UPLOAD_BUFFER_BYTES: usize = 256 * 1024;
 const UPLOAD_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
-// Jobs persisted by a reader that published schema 6, 7 or 8 stay readable, so
-// a restart can retire them instead of failing to load its state. Each older
-// schema's files are a prefix of the next one's.
+// Jobs persisted by a reader that published an older schema stay readable, so
+// a restart can retire them instead of failing to load its state. Schema 9 has
+// the current files; each older schema's are a prefix of the next one's.
 const LEGACY_SCHEMA_EIGHT_FILES: [&str; 12] = [
     "channels.json",
     "videos.json",
@@ -380,7 +380,10 @@ impl RemotePublication {
             ));
         }
         let generation = self.job_directory(job_id)?.join(GENERATION_DIRECTORY);
-        for name in RAW_GENERATION_FILES {
+        // An attempt that stopped after moving the files left none here;
+        // installation then checks them where they are.
+        let present = generation.exists().then_some(RAW_GENERATION_FILES);
+        for name in present.into_iter().flatten() {
             let expected = manifest
                 .files
                 .get(name)
@@ -648,6 +651,7 @@ fn validate_persisted_job(job: &PersistedJob) -> Result<(), IndexStoreError> {
     let (schema_version, generation_files): (u8, &[&str]) =
         match job.compatibility.generation_format.as_str() {
             crate::RAW_GENERATION_FORMAT => (GENERATION_SCHEMA_VERSION, &RAW_GENERATION_FILES),
+            "raw-index-schema-9-v1" => (9, &RAW_GENERATION_FILES),
             "raw-index-schema-8-v1" | "raw-index-schema-8-v2" => (8, &LEGACY_SCHEMA_EIGHT_FILES),
             "raw-index-schema-7-v1" | "raw-index-schema-7-v2" => (7, LEGACY_SCHEMA_SEVEN_FILES),
             "raw-index-schema-6-v1" => (6, LEGACY_SCHEMA_SIX_FILES),

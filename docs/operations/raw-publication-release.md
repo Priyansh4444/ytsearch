@@ -15,9 +15,9 @@ jq '.resources | {raw_reader_canary, raw_publication_builder}' \
 ```
 
 Both stay stopped with restart policy `no` and no services. Their volumes are 10 GB (2026-10-10; production state was 6.1 GB). Grow one with `flyctl volumes extend` if a trial needs more; volumes cannot shrink. The reader also
-has no checks, skips DNS, and mirrors production's four shared CPUs and 4 GiB. The builder is
-an inert `sleep infinity` Machine: one performance CPU and 4 GB for a full schema
-migration, two shared CPUs and 2 GB for the default incremental profile. The
+has no checks, skips DNS, and uses four shared CPUs and 2 GiB. The builder runs
+`sleep infinity` until a publication starts. Use `performance-1x-8gb` for a full
+schema rebuild and `shared-2x` for the default incremental profile. The
 scripts reject any drift.
 
 ## Build immutable overlays
@@ -115,6 +115,14 @@ the SSH process, not the server.
   silently using the code default of one. The gate must include broad terms such as
   `react` and `fire`, keep every request below 200 ms, and see no new OOM.
 
+For a temporary private driver, size the CPU for four simultaneous workers.
+In San Jose two shared CPUs stalled before the activation handshake on
+2026-12-21. Four performance CPUs sustained the required load through activation.
+After the run, verify the evidence archive checksum and both stopped Machines.
+If a previous collection already saved the archive, verify that copy before
+retrying a download. Fly refuses to overwrite it. Confirm token revocation and
+removal of the temporary Machine and app even after a collection retry.
+
 Off Fly, gate requests travel from the operator's machine through a local Fly
 proxy, so the 200 ms limit includes that round trip. A Fly-hosted driver uses
 the verified canary's exact private IPv6 address directly, matching the serving
@@ -159,9 +167,9 @@ The one command performs these checks in order:
 7. Requires every direct Raw request on the private Fly path to complete in
    under 200 ms with zero HTTP, JSON, metrics, or search errors. Browser and
    Cloudflare transit time remain a separate production check.
-8. Requires reader process RSS at or below 60% of its allocation (2.4 GiB on
-   the 4-GiB reader). It requires reader cgroup memory at or below 80% of its
-   allocation (3.2 GiB) and builder cgroup memory at or below 80% of its selected profile. It also requires observed swap of zero, no OOM event, and
+8. Requires reader process RSS at or below 60% of its allocation (1.2 GiB on
+   the 2-GiB reader). It requires reader cgroup memory at or below 80% of its
+   allocation (1.6 GiB) and builder cgroup memory at or below 80% of its selected profile. It also requires observed swap of zero, no OOM event, and
    volume utilization below 80%. These gates measure memory and disk, not CPU
    utilization. Cgroup v2 uses kernel
    peak counters. Fly's current cgroup v1 reports an unusable zero peak, so the
@@ -183,9 +191,10 @@ ends with `result.json`, which attests the full source commit, corpus digest,
 and resolved reader and builder image digests. The runner passes the admin key
 through a mode-600 temporary header file instead of a command argument.
 
-Direct Raw benchmark requests bypass the API's creator-alias resolution. Keep
-case filters and expected handles canonical (`@t3dotgg`, not the API alias
-`@theo`); the expected video IDs and snippet tokens remain independent contracts.
+Direct Raw requests bypass creator aliases. The isolated corpus stores
+`@t3dotgg`. Preserve that handle, the expected video IDs and the snippet checks
+for the gate. For production timing comparisons, check the active handles
+first. See [reader performance](../playbooks/reader-performance.md#traps).
 
 ## Failure handling
 
@@ -208,18 +217,12 @@ The builder resource probe represents `starting`, `stopping`, and `stopped`
 without memory values. Started samples still require valid counters, the exact
 volume mount, and uninterrupted sampling within the gate's allowed gap.
 
-The reader memory gate originally used 80% of its 2.5-GiB allocation (2 GiB).
-Commit `1658132` approved that allocation for double residency on 2026-09-27;
-the old fixed 1.6-GiB threshold still described the earlier 2-GiB Machine.
-The gate now derives its limit and attested size from one fixed reader size.
-That change retained the 1.5-GiB process RSS cap. After the owner-approved
-4-GiB allocation on 2026-11-17, both reader limits derive from the same fixed
-allocation: 60% for process RSS and 80% for physical cgroup memory. The first
-4-GiB canary observed 1,664,266,240 bytes of process RSS while the whole VM's
-measured memory stayed below 1,486,725,120 bytes with no swap or OOM. RSS counts
-shared file pages per mapping during generation overlap; it is not the VM's
-physical footprint. This corrects the stale process allowance at its original
-ratio, and does not change the approved VM size, latency or swap limits.
+During activation the reader keeps serving the old generation until the new
+one is warm. Linux counts resident file pages once per mapping in process RSS,
+even when hard links share the physical pages. On 2026-12-21 the 2-GiB canary
+peaked at 1,561,145,344 bytes RSS and 1,413,636,096 bytes of cgroup memory.
+The reader now shares live mappings of unchanged immutable files. Check both
+memory limits during the overlap and retain the zero-swap requirement.
 
 Direct benchmark samples include connection time, time to first byte, total
 curl time, and `server_ms` from the reader's `Server-Timing: raw;dur=...`
@@ -243,3 +246,12 @@ model and Qdrant on the retained canary volume (about 900 MB RSS on 2026-11-16).
 Staging and the gate now enforce the isolated path before starting. This does
 not change production hybrid search; validate the real co-located deployment
 and browser E2E separately after a passing Raw gate.
+
+On 2026-12-21 the reader passed lexical readiness while Qdrant could not read
+its root-owned configuration. A build under `umask 077` had copied the public
+YAML with mode `0600`. The overlay now sets `0644` explicitly and tests access
+as `rawsearch`. For the next reader promotion, inspect Fly's `config.init.exec`.
+The temporary override on `79e4124` sets that file mode before executing the
+entrypoint. Clear this override when deploying the verified fixed image and
+preserve the other init settings. After startup, request `mode=hybrid` and
+check the **returned** mode. HTTP 200 alone can mean lexical fallback.

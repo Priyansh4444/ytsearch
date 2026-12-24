@@ -5,10 +5,12 @@ mod accelerators;
 mod common_words;
 mod compact_recovery;
 mod format_invariants;
+mod moment_spans;
 mod partitioned_scan;
 mod posting_skips;
 mod quoted_conjunction;
 mod repeated_tokens;
+mod schema_ten;
 mod workload_bench;
 
 const _: () = assert!(std::mem::size_of::<IndexedField>() == 1);
@@ -517,34 +519,17 @@ fn schema_six_reconstructs_complete_positions_from_aligned_sidecars() {
         .lookup("echo")
         .expect("lookup")
         .expect("echo term");
-    let posting_bytes = engine
-        .postings_range(entry.text_offset, entry.text_length)
-        .expect("posting range");
-    let mut posting_cursor = 0;
-    assert_eq!(
-        read_varint(posting_bytes, &mut posting_cursor, posting_bytes.len()).expect("document"),
-        0
-    );
-    let frequency =
-        read_varint(posting_bytes, &mut posting_cursor, posting_bytes.len()).expect("frequency");
-    assert_eq!(posting_cursor, posting_bytes.len());
-
-    let first_bytes = engine
+    let streams = engine
         .inner
-        .positions
-        .range(entry.term, IndexedField::Text)
-        .expect("first positions");
-    let mut first_cursor = 0;
-    let first =
-        read_varint(first_bytes, &mut first_cursor, first_bytes.len()).expect("first position");
-    assert_eq!(first_cursor, first_bytes.len());
-    let remaining = engine
-        .inner
-        .full_positions
-        .range(entry.term, IndexedField::Text)
-        .expect("remaining positions");
+        .positioned_streams(entry, IndexedField::Text)
+        .expect("streams");
+    let mut postings = streams.postings.cursor();
+    assert_eq!(postings.next().expect("posting"), Some(0));
+    let frequency = postings.frequency().expect("frequency");
+    let first = postings.first_position().expect("first position");
+    assert_eq!(postings.next().expect("end"), None);
     let mut positions = Vec::new();
-    let mut cursor = crate::positions::PositionCursor::new(remaining);
+    let mut cursor = crate::positions::PositionCursor::new(streams.remaining_positions);
     cursor
         .read_into(first, frequency, &mut positions)
         .expect("decode positions");
@@ -1057,11 +1042,10 @@ fn schema_seven_bigram_is_targeted_but_small_queries_remain_document_exact() {
     let manifest_path = index_path.join(MANIFEST_FILE);
     let mut manifest: Manifest =
         serde_json::from_reader(File::open(&manifest_path).unwrap()).unwrap();
-    manifest.schema_version = 7;
-    manifest.files = build_manifest_files(&index_path, 7).unwrap();
+    manifest.files = manifest_files(&index_path, GENERATION_FILES.split_at(11).0).unwrap();
     serde_json::to_writer_pretty(File::create(&manifest_path).unwrap(), &manifest).unwrap();
 
-    let engine = RawSearchEngine::open(&index_path).expect("reopen schema seven index");
+    let engine = RawSearchEngine::open(&index_path).expect("reopen index");
     let mut matches = (0..4)
         .map(|document| DocMatch::new(document, 1.0, true))
         .collect::<Vec<_>>();
@@ -1190,8 +1174,7 @@ fn large_schema_seven_pair_absence_does_not_restore_loose_proximity() {
         let manifest_path = index_path.join(MANIFEST_FILE);
         let mut manifest: Manifest =
             serde_json::from_reader(File::open(&manifest_path).unwrap()).unwrap();
-        manifest.schema_version = 7;
-        manifest.files = build_manifest_files(&index_path, 7).unwrap();
+        manifest.files = manifest_files(&index_path, GENERATION_FILES.split_at(11).0).unwrap();
         serde_json::to_writer_pretty(File::create(&manifest_path).unwrap(), &manifest).unwrap();
     };
 
@@ -1936,11 +1919,13 @@ fn streaming_plan_preserves_exactness_when_an_exact_and_prefix_alternative_match
 fn streaming_conjunction_rejects_a_non_intersecting_out_of_range_posting() {
     let (_root, engine) = streaming_edge_engine();
     let mut malformed = streaming_text_alternative(&engine, "middle", 1 << 3, 1.0);
-    // `middle` has one posting whose frequency is the two-byte varint for 200.
-    // Starting at that frequency and extending one byte into the next posting
-    // creates a well-formed record for document 200 without mutating the mmap.
-    assert_eq!(malformed.entry.text_length, 3);
+    // `middle` has one posting: 01 01 01 c8 is the width of a frequency, the bit
+    // that says there is one, document 1, and the frequency 200. The list after
+    // it starts with 01. One byte later that reads as a posting of document 200
+    // (c8 01), without changing the mapped file.
+    assert_eq!(malformed.entry.text_length, 4);
     malformed.entry.text_offset += 1;
+    malformed.entry.text_length += 1;
     let other = streaming_text_alternative(&engine, "anchor", 1 << 2, 1.0);
     let result = engine.stream_plan_conjunction(&[
         TermPlan {
@@ -1958,7 +1943,7 @@ fn streaming_conjunction_rejects_a_non_intersecting_out_of_range_posting() {
     };
     assert!(matches!(
         error,
-        Error::Corrupt(message) if message.contains("document is out of bounds")
+        Error::Corrupt(message) if message.contains("identifier is out of bounds")
     ));
 }
 
@@ -1984,7 +1969,7 @@ fn streaming_conjunction_validates_a_zero_frequency_nonempty_posting_range() {
     };
     assert!(matches!(
         error,
-        Error::Corrupt(message) if message.contains("posting count exceeds")
+        Error::Corrupt(message) if message.contains("count does not match lexicon")
     ));
 }
 
@@ -2867,37 +2852,6 @@ fn title_postings_are_document_sorted_across_interleaved_videos() {
             .map(|candidate| candidate.document())
             .collect::<Vec<_>>(),
         vec![0, 1, 2]
-    );
-}
-
-#[test]
-fn schema_six_reader_remains_compatible_without_bigram_sidecars() {
-    let (root, engine) = test_engine();
-    let expected = engine.search(&grouped_query("memory mapped")).unwrap();
-    drop(engine);
-    let index = root.path().join("index");
-    let manifest_path = index.join(MANIFEST_FILE);
-    let mut manifest: Value =
-        serde_json::from_reader(File::open(&manifest_path).expect("manifest"))
-            .expect("manifest JSON");
-    manifest["schema_version"] = json!(6);
-    let files = manifest["files"].as_object_mut().expect("manifest files");
-    for name in [bigram::TEXT_BIGRAM_FILE, bigram::TITLE_BIGRAM_FILE] {
-        files.remove(name);
-        fs::remove_file(index.join(name)).unwrap();
-    }
-    serde_json::to_writer_pretty(
-        File::create(&manifest_path).expect("rewrite manifest"),
-        &manifest,
-    )
-    .expect("write schema 6 manifest");
-
-    let rollback = RawSearchEngine::open(&index).expect("open schema 6 rollback");
-    assert!(rollback.inner.text_bigrams.is_none());
-    assert!(rollback.inner.title_bigrams.is_none());
-    assert_eq!(
-        rollback.search(&grouped_query("memory mapped")).unwrap(),
-        expected
     );
 }
 

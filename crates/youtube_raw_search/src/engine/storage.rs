@@ -86,6 +86,8 @@ impl Lexicon {
     }
 }
 
+const LEGACY_POSITIONS_MAGIC: &[u8; 8] = b"RAWLOC01";
+
 impl PositionIndex {
     fn open(path: &Path, magic: &[u8; 8], expected_terms: usize) -> Result<Self> {
         let file = MappedFile::open(path, magic)?;
@@ -150,63 +152,35 @@ impl PositionIndex {
 
 impl<'a> PositionedPostingCursor<'a> {
     pub(super) fn new(
-        postings: &'a [u8],
-        first_positions: &'a [u8],
-        remaining_positions: &'a [u8],
-        expected: u32,
+        streams: skips::PositionedStreams<'a>,
         skips: Option<Arc<[skips::SkipEntry]>>,
     ) -> Self {
         Self {
-            postings,
-            posting_cursor: 0,
-            first_positions,
-            first_cursor: 0,
-            remaining_positions: PositionCursor::new(remaining_positions),
-            previous_id: 0,
-            decoded: 0,
-            expected,
+            postings: streams.postings.cursor(),
+            remaining_positions: PositionCursor::new(streams.remaining_positions),
             skips,
         }
     }
 
-    pub(super) fn skip_entry(&self) -> Result<skips::SkipEntry> {
-        let offset = |value: usize| {
-            u32::try_from(value)
-                .map_err(|_| Error::Corrupt("posting stream offset exceeds u32".to_string()))
-        };
+    pub(super) fn skip_entry(&mut self) -> Result<skips::SkipEntry> {
         Ok(skips::SkipEntry {
-            previous_id: self.previous_id,
-            decoded: self.decoded,
-            posting_cursor: offset(self.posting_cursor)?,
-            first_cursor: offset(self.first_cursor)?,
-            remaining_cursor: offset(self.remaining_positions.offset())?,
+            postings: self.postings.checkpoint()?,
+            remaining_cursor: u32::try_from(self.remaining_positions.offset())
+                .map_err(|_| Error::Corrupt("position stream offset exceeds u32".to_string()))?,
         })
     }
 
     /// Jumps to the last checkpoint whose postings all precede `target`.
     fn seek_before(&mut self, target: u32) {
-        let Some(skips) = &self.skips else {
-            return;
-        };
-        let index = skips.partition_point(|entry| entry.previous_id < target);
-        let Some(entry) = index.checked_sub(1).map(|index| skips[index]) else {
-            return;
-        };
-        if entry.decoded <= self.decoded {
-            return;
+        if let Some(skips) = &self.skips
+            && let Some(entry) = skips
+                .partition_point(|entry| entry.postings.id < target)
+                .checked_sub(1)
+                .and_then(|index| skips.get(index))
+            && self.postings.resume(&entry.postings)
+        {
+            self.remaining_positions.seek(widen(entry.remaining_cursor));
         }
-        let (Ok(posting_cursor), Ok(first_cursor), Ok(remaining_cursor)) = (
-            usize::try_from(entry.posting_cursor),
-            usize::try_from(entry.first_cursor),
-            usize::try_from(entry.remaining_cursor),
-        ) else {
-            return;
-        };
-        self.previous_id = entry.previous_id;
-        self.decoded = entry.decoded;
-        self.posting_cursor = posting_cursor;
-        self.first_cursor = first_cursor;
-        self.remaining_positions.seek(remaining_cursor);
     }
 
     pub(super) fn next_at_least(
@@ -215,54 +189,19 @@ impl<'a> PositionedPostingCursor<'a> {
         positions: &mut Vec<u32>,
     ) -> Result<Option<u32>> {
         self.seek_before(target);
-        loop {
-            if self.posting_cursor == self.postings.len() {
-                if self.decoded != self.expected || self.first_cursor != self.first_positions.len()
-                {
-                    return Err(Error::Corrupt(
-                        "posting and complete-position streams are misaligned".to_string(),
-                    ));
-                }
-                self.remaining_positions.finish()?;
-                positions.clear();
-                return Ok(None);
+        while let Some(id) = self.postings.next()? {
+            let frequency = self.postings.frequency()?;
+            if id >= target {
+                let first_position = self.postings.first_position()?;
+                self.remaining_positions
+                    .read_into(first_position, frequency, positions)?;
+                return Ok(Some(id));
             }
-
-            let delta = read_varint(self.postings, &mut self.posting_cursor, self.postings.len())?;
-            if self.decoded > 0 && delta == 0 {
-                return Err(Error::Corrupt(
-                    "posting identifiers must be strictly increasing".to_string(),
-                ));
-            }
-            let id = self
-                .previous_id
-                .checked_add(delta)
-                .ok_or_else(|| Error::Corrupt("posting identifier overflows u32".to_string()))?;
-            let frequency =
-                read_varint(self.postings, &mut self.posting_cursor, self.postings.len())?;
-            let first_position = read_varint(
-                self.first_positions,
-                &mut self.first_cursor,
-                self.first_positions.len(),
-            )?;
-            self.previous_id = id;
-            self.decoded = self
-                .decoded
-                .checked_add(1)
-                .ok_or_else(|| Error::Corrupt("posting count overflows u32".to_string()))?;
-            if self.decoded > self.expected {
-                return Err(Error::Corrupt(
-                    "posting count exceeds the lexicon frequency".to_string(),
-                ));
-            }
-            if id < target {
-                self.remaining_positions.skip(frequency)?;
-                continue;
-            }
-            self.remaining_positions
-                .read_into(first_position, frequency, positions)?;
-            return Ok(Some(id));
+            self.remaining_positions.skip(frequency)?;
         }
+        self.remaining_positions.finish()?;
+        positions.clear();
+        Ok(None)
     }
 }
 
@@ -270,115 +209,6 @@ impl PhraseCursor<'_> {
     pub(super) fn advance_to(&mut self, target: u32) -> Result<()> {
         self.id = self.postings.next_at_least(target, &mut self.positions)?;
         Ok(())
-    }
-}
-
-impl DocumentTable {
-    fn open(path: &Path) -> Result<Self> {
-        let file = MappedFile::open(path, METADATA_MAGIC)?;
-        let documents = read_u32(file.bytes(), 8)? as usize;
-        let blocks = read_u32(file.bytes(), HEADER_BYTES)? as usize;
-        let document_bytes = documents
-            .checked_mul(DOCUMENT_RECORD_BYTES)
-            .ok_or_else(|| Error::Corrupt("document metadata overflows".to_string()))?;
-        let blocks_start = METADATA_PREFIX_BYTES
-            .checked_add(document_bytes)
-            .ok_or_else(|| Error::Corrupt("block metadata offset overflows".to_string()))?;
-        let expected = blocks_start
-            .checked_add(blocks.saturating_mul(BLOCK_RECORD_BYTES))
-            .ok_or_else(|| Error::Corrupt("block metadata length overflows".to_string()))?;
-        if expected != file.bytes().len() {
-            return Err(Error::Corrupt(
-                "metadata file has an invalid length".to_string(),
-            ));
-        }
-        Ok(Self {
-            file,
-            documents,
-            blocks,
-            blocks_start,
-        })
-    }
-
-    #[inline]
-    pub(super) fn document(&self, id: u32) -> Result<DocumentRecord> {
-        if id as usize >= self.documents {
-            return Err(Error::Corrupt(format!("document {id} is out of bounds")));
-        }
-        let offset = METADATA_PREFIX_BYTES + id as usize * DOCUMENT_RECORD_BYTES;
-        // `open` validates the complete fixed-width table; check this record once.
-        let bytes = self
-            .file
-            .bytes()
-            .get(offset..offset + DOCUMENT_RECORD_BYTES)
-            .ok_or_else(|| Error::Corrupt("u32 extends beyond file".to_string()))?;
-        Ok(DocumentRecord {
-            block: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            offset: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            length: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            video: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            tokens: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            t_start_ms: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
-        })
-    }
-
-    #[inline]
-    pub(super) fn document_tokens(&self, id: u32) -> Result<u32> {
-        if id as usize >= self.documents {
-            return Err(Error::Corrupt(format!("document {id} is out of bounds")));
-        }
-        read_u32(
-            self.file.bytes(),
-            METADATA_PREFIX_BYTES + id as usize * DOCUMENT_RECORD_BYTES + 16,
-        )
-    }
-
-    /// Starts loading `id`'s search fields into cache without waiting for
-    /// them. Scans that know their next documents call this a few documents
-    /// ahead, since each record read is otherwise a cache miss.
-    #[inline]
-    pub(super) fn prefetch_search_document(&self, id: u32) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: SSE is part of the x86-64 baseline, and a prefetch never
-        // dereferences or faults, even for an address outside the mapping.
-        unsafe {
-            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                self.file
-                    .bytes()
-                    .as_ptr()
-                    .wrapping_add(METADATA_PREFIX_BYTES + id as usize * DOCUMENT_RECORD_BYTES + 12)
-                    .cast(),
-            );
-        }
-    }
-
-    #[inline]
-    pub(super) fn search_document(&self, id: u32) -> Result<SearchDocumentRecord> {
-        if id as usize >= self.documents {
-            return Err(Error::Corrupt(format!("document {id} is out of bounds")));
-        }
-        let offset = METADATA_PREFIX_BYTES + id as usize * DOCUMENT_RECORD_BYTES + 12;
-        let bytes =
-            self.file.bytes().get(offset..offset + 12).ok_or_else(|| {
-                Error::Corrupt("document search metadata is truncated".to_string())
-            })?;
-        Ok(SearchDocumentRecord {
-            video: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            tokens: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            t_start_ms: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-        })
-    }
-
-    pub(super) fn block(&self, id: u32) -> Result<BlockRecord> {
-        if id as usize >= self.blocks {
-            return Err(Error::Corrupt(format!("block {id} is out of bounds")));
-        }
-        let offset = self.blocks_start + id as usize * BLOCK_RECORD_BYTES;
-        Ok(BlockRecord {
-            offset: read_u64(self.file.bytes(), offset)?,
-            compressed_length: read_u32(self.file.bytes(), offset + 8)?,
-            uncompressed_length: read_u32(self.file.bytes(), offset + 12)?,
-        })
     }
 }
 
@@ -397,36 +227,26 @@ impl RawSearchEngine {
 
     fn open_with_validation(index_path: &Path, validation: ManifestValidation) -> Result<Self> {
         let manifest: Manifest =
-            serde_json::from_reader(BufReader::new(File::open(index_path.join(MANIFEST_FILE))?))?;
-        // Schemas 5 and 8 are retired (no production generation used them).
-        // Schema 6 remains the immutable base index; published generations
-        // are schema 7, or schema 9 (7 plus accelerators).
-        if !matches!(manifest.schema_version, 6 | 7 | 9) {
+            serde_json::from_slice(&fs::read(index_path.join(MANIFEST_FILE))?)?;
+        let legacy = manifest.is_legacy();
+        if matches!(validation, ManifestValidation::VerifiedByBuilder) && legacy {
             return Err(Error::Corrupt(format!(
-                "unsupported schema version {}; this reader opens schemas 6, 7, and 9",
-                manifest.schema_version
+                "newly built index does not use schema version {SCHEMA_VERSION}"
             )));
         }
-        if matches!(validation, ManifestValidation::VerifiedByBuilder)
-            && !matches!(manifest.schema_version, 7 | 9)
-        {
-            return Err(Error::Corrupt(
-                "newly built index does not use schema version 7 or 9".to_string(),
-            ));
-        }
-        {
-            // Builder-verified opens still check the complete file list and all
-            // byte lengths. Only the redundant content reads and BLAKE3 work
-            // are skipped.
-            validate_manifest_files(index_path, &manifest, validation)?;
-        }
+        // Builder-verified opens still check the complete file list and all
+        // byte lengths. Only the redundant content reads and BLAKE3 work
+        // are skipped.
+        validate_manifest_files(index_path, &manifest, validation)?;
         let metadata_started = std::time::Instant::now();
         tracing::info!(
             schema_version = manifest.schema_version,
             "opening raw generation metadata and indexes"
         );
+        // serde_json parses a slice about twice as fast as a reader, which it
+        // pulls one byte at a time. The bytes are freed right after parsing.
         let videos: Vec<VideoMeta> =
-            serde_json::from_reader(BufReader::new(File::open(index_path.join(VIDEOS_FILE))?))?;
+            serde_json::from_slice(&fs::read(index_path.join(VIDEOS_FILE))?)?;
         // Scans treat a video whose span equals its length as one contiguous
         // run, which holds only if its documents ascend strictly.
         if !videos
@@ -438,13 +258,17 @@ impl RawSearchEngine {
             ));
         }
         let channels: Vec<Value> =
-            serde_json::from_reader(BufReader::new(File::open(index_path.join(CHANNELS_FILE))?))?;
+            serde_json::from_slice(&fs::read(index_path.join(CHANNELS_FILE))?)?;
         let lexicon = Lexicon::open(&index_path.join(LEXICON_FILE))?;
         let fuzzy = FuzzyIndex::open(index_path, lexicon.count)?;
-        let postings = MappedFile::open(&index_path.join(POSTINGS_FILE), POSTINGS_MAGIC)?;
+        let postings = PostingFile::open(&index_path.join(POSTINGS_FILE), legacy)?;
         let positions = PositionIndex::open(
             &index_path.join(POSITIONS_FILE),
-            POSITIONS_MAGIC,
+            if legacy {
+                LEGACY_POSITIONS_MAGIC
+            } else {
+                POSITIONS_MAGIC
+            },
             lexicon.count,
         )?;
         let full_positions = PositionIndex::open(
@@ -452,10 +276,8 @@ impl RawSearchEngine {
             FULL_POSITIONS_MAGIC,
             lexicon.count,
         )?;
-        let documents = MappedFile::open(&index_path.join(DOCUMENTS_FILE), DOCUMENTS_MAGIC)?;
-        // Responses read a few ~5 KB compressed blocks at scattered offsets.
-        documents.advise_random();
-        let metadata = DocumentTable::open(&index_path.join(METADATA_FILE))?;
+        let documents = DocumentStore::open(&index_path.join(DOCUMENTS_FILE), legacy)?;
+        let metadata = DocumentTable::open(&index_path.join(METADATA_FILE), legacy)?;
         let (text_bigrams, title_bigrams) = if manifest.schema_version >= 7 {
             let text = bigram::BigramIndex::open(&index_path.join(bigram::TEXT_BIGRAM_FILE))?;
             let title = bigram::BigramIndex::open(&index_path.join(bigram::TITLE_BIGRAM_FILE))?;
@@ -477,7 +299,7 @@ impl RawSearchEngine {
         } else {
             (None, None)
         };
-        let (accelerators, bitmaps, plan_bounds) = if manifest.schema_version >= 9 {
+        let (accelerators, bitmaps, plan_bounds) = if manifest.is_accelerated() {
             (
                 Some(accelerators::Accelerators::open(
                     &index_path.join(accelerators::ACCELERATORS_FILE),
@@ -530,6 +352,7 @@ impl RawSearchEngine {
                 documents,
                 metadata,
                 partition: std::sync::OnceLock::new(),
+                moment_spans: std::sync::OnceLock::new(),
                 skips: skips::SkipDirectory::default(),
                 index_bytes: directory_size(index_path)?,
             }),
@@ -612,7 +435,7 @@ impl RawSearchEngine {
                         Ok(())
                     } else {
                         // Plan scans, then fault only the pages needed by actual
-                        // recent requests, including schema-9 sidecars and snippets.
+                        // recent requests, including accelerators and snippets.
                         // Full-file prefetch would duplicate unused fallback pages
                         // beside the still-serving generation during activation.
                         partition::DocumentPartition::plan_now(&engine.inner);
@@ -662,7 +485,7 @@ fn prefetch_hot_mappings_until(inner: &EngineInner, deadline: std::time::Instant
     let files = [
         &inner.lexicon.file,
         &inner.fuzzy.file,
-        &inner.postings,
+        &inner.postings.file,
         &inner.positions.file,
         &inner.full_positions.file,
         &inner.metadata.file,
@@ -700,7 +523,7 @@ fn prefetch_hot_mappings(inner: &EngineInner) {
     let files = [
         &inner.lexicon.file,
         &inner.fuzzy.file,
-        &inner.postings,
+        &inner.postings.file,
         &inner.positions.file,
         &inner.full_positions.file,
         &inner.metadata.file,
@@ -719,94 +542,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    // Handwritten RAWMET02 bytes, independent of the metadata writer. Distinct
-    // byte patterns expose endian, field-order and record-stride mistakes.
-    const DOCUMENT_METADATA_FIXTURE: &[u8] = &[
-        b'R', b'A', b'W', b'M', b'E', b'T', b'0', b'2', // magic
-        2, 0, 0, 0, 1, 0, 0, 0, // two documents, version one
-        1, 0, 0, 0, 0, 0, 0, 0, // one block, reserved
-        0x04, 0x03, 0x02, 0x01, // first: block
-        0x40, 0x30, 0x20, 0x10, // offset
-        0x88, 0x77, 0x66, 0x55, // length
-        0xef, 0xcd, 0xab, 0x90, // video
-        0x01, 0x00, 0x00, 0x80, // tokens
-        0xff, 0xff, 0xff, 0xff, // t_start_ms
-        9, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0, // second: block, offset, length
-        12, 0, 0, 0, 13, 0, 0, 0, 14, 0, 0, 0, // video, tokens, t_start_ms
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // block metadata
-    ];
-
-    #[test]
-    fn document_metadata_decodes_literal_little_endian_records() {
-        let root = TempDir::new().expect("temp dir");
-        let path = root.path().join("metadata.bin");
-        fs::write(&path, DOCUMENT_METADATA_FIXTURE).expect("write literal metadata");
-        let table = DocumentTable::open(&path).expect("open literal metadata");
-
-        let first = table.document(0).expect("first record");
-        assert_eq!(
-            (
-                first.block,
-                first.offset,
-                first.length,
-                first.video,
-                first.tokens,
-                first.t_start_ms
-            ),
-            (
-                0x01020304,
-                0x10203040,
-                0x55667788,
-                0x90abcdef,
-                0x80000001,
-                u32::MAX
-            )
-        );
-        let last = table.document(1).expect("last record");
-        assert_eq!(
-            (
-                last.block,
-                last.offset,
-                last.length,
-                last.video,
-                last.tokens,
-                last.t_start_ms
-            ),
-            (9, 10, 11, 12, 13, 14)
-        );
-        for id in [2, u32::MAX] {
-            assert!(matches!(
-                table.document(id),
-                Err(Error::Corrupt(message)) if message == format!("document {id} is out of bounds")
-            ));
-        }
-    }
-
-    #[test]
-    fn document_metadata_open_rejects_every_truncated_record_boundary() {
-        let root = TempDir::new().expect("temp dir");
-        let path = root.path().join("metadata.bin");
-        // Once the count fields are readable, no partial record or block table
-        // may enter the reader. The final byte of the final block matters too.
-        for length in 24..DOCUMENT_METADATA_FIXTURE.len() {
-            fs::write(&path, &DOCUMENT_METADATA_FIXTURE[..length])
-                .expect("write truncated metadata");
-            assert!(
-                matches!(
-                    DocumentTable::open(&path),
-                    Err(Error::Corrupt(message)) if message == "metadata file has an invalid length"
-                ),
-                "accepted metadata of length {length}"
-            );
-        }
-        let mut oversized = DOCUMENT_METADATA_FIXTURE.to_vec();
-        oversized.push(0);
-        fs::write(&path, oversized).expect("write oversized metadata");
-        assert!(matches!(
-            DocumentTable::open(&path),
-            Err(Error::Corrupt(message)) if message == "metadata file has an invalid length"
-        ));
-    }
     #[test]
     fn expired_warmup_fails_and_reaps_its_engine_reference() {
         let root = TempDir::new().unwrap();

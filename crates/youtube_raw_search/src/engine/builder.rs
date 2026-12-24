@@ -1,4 +1,8 @@
+use super::byte_column;
+use super::document_store::{DocumentStoreWriter, Line, for_each_text};
+use super::postings::encode_postings;
 use super::*;
+use serde_json::Map;
 
 #[cfg(test)]
 thread_local! {
@@ -254,7 +258,7 @@ pub fn build_index(
     build_index_from_lines(chunk_lines, channels, index_path)
 }
 
-/// Builds a publication candidate: schema 7 plus the schema-9 accelerators.
+/// Builds a publication candidate: a complete generation with accelerators.
 pub(crate) fn build_publication_candidate<I>(
     chunk_lines: I,
     channels: Vec<Value>,
@@ -264,13 +268,10 @@ where
     I: Iterator<Item = Result<String>>,
 {
     build_index_from_lines(chunk_lines, channels, index_path)?;
-    super::accelerators::upgrade_to_schema_nine(
-        index_path,
-        super::accelerators::AcceleratorConfig::PRODUCTION,
-    )
+    accelerate_generation(index_path)
 }
 
-fn build_index_from_lines<I>(
+pub(super) fn build_index_from_lines<I>(
     chunk_lines: I,
     channels: Vec<Value>,
     index_path: &Path,
@@ -284,8 +285,7 @@ where
     }
     fs::create_dir_all(index_path)?;
 
-    let documents_path = index_path.join(DOCUMENTS_FILE);
-    let mut document_output = create_with_header(&documents_path, DOCUMENTS_MAGIC, 0)?;
+    let mut document_store = DocumentStoreWriter::create(index_path)?;
     let position_spool_path = index_path.join(POSITION_SPOOL_FILE);
     let mut position_spool = PositionSpoolWriter::create(&position_spool_path)?;
     let mut position_scratch = Vec::new();
@@ -294,13 +294,8 @@ where
     let mut posting_spool_writer = ShardSpoolWriter::create(posting_spool.path())?;
     let mut videos = Vec::<VideoMeta>::new();
     let mut video_ids = HashMap::<String, u32>::new();
-    let document_record_spool_path = index_path.join(DOCUMENT_RECORD_SPOOL_FILE);
-    let mut document_record_spool = ColdWriter::create(&document_record_spool_path)?;
     let mut document_count = 0_u32;
     let mut last_document_start = Vec::<Option<u32>>::new();
-    let mut block_records = Vec::<BlockRecord>::new();
-    let mut block_bytes = Vec::<u8>::with_capacity(256 * 1024);
-    let mut block_document_count = 0_usize;
     let mut total_tokens = 0_u64;
 
     for line in chunk_lines {
@@ -308,7 +303,8 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let source: IndexDocument = serde_json::from_str(&line)?;
+        let fields: Map<String, Value> = serde_json::from_str(&line)?;
+        let source = IndexDocument::deserialize(&fields)?;
         let published_at_timestamp = source.published_at_timestamp.or_else(|| {
             source
                 .published_at
@@ -369,9 +365,6 @@ where
             &mut position_scratch,
         )?;
 
-        let line_bytes = line.as_bytes();
-        let offset = block_bytes.len() as u32;
-        block_bytes.extend_from_slice(line_bytes);
         if let Some(previous_start) = last_document_start[video as usize]
             && source.t_start_ms < previous_start
         {
@@ -380,29 +373,20 @@ where
                 videos[video as usize].id, source.t_start_ms, previous_start
             )));
         }
-        let record = DocumentRecord {
-            block: block_records.len() as u32,
-            offset,
-            length: line_bytes.len() as u32,
-            video,
-            tokens: document_tokens,
-            t_start_ms: source.t_start_ms,
-        };
-        write_document_record(&mut document_record_spool, record)?;
         last_document_start[video as usize] = Some(source.t_start_ms);
         videos[video as usize].documents.push(document);
-        block_document_count += 1;
-
-        if block_document_count == DOCUMENTS_PER_BLOCK {
-            flush_document_block(&mut document_output, &mut block_bytes, &mut block_records)?;
-            block_document_count = 0;
-        }
+        document_store.push(Line {
+            record: DocumentRecord {
+                video,
+                t_start_ms: source.t_start_ms,
+            },
+            tokens: document_tokens,
+            text: source.text,
+            fields,
+            json: line,
+        })?;
     }
-    if !block_bytes.is_empty() {
-        flush_document_block(&mut document_output, &mut block_bytes, &mut block_records)?;
-    }
-    document_output.finish()?;
-    document_record_spool.finish()?;
+    let block_count = document_store.finish()?;
     position_spool.finish()?;
     posting_spool_writer.finish()?;
 
@@ -412,12 +396,6 @@ where
     let mut video_output = ColdWriter::create(&index_path.join(VIDEOS_FILE))?;
     serde_json::to_writer(&mut video_output, &videos)?;
     video_output.finish()?;
-    write_metadata(
-        index_path,
-        document_count,
-        &document_record_spool_path,
-        &block_records,
-    )?;
     let position_spool = MappedFile::open(&position_spool_path, POSITION_SPOOL_MAGIC)?;
     let lexicon = write_postings(index_path, posting_spool.path(), &videos, &position_spool)?;
     drop(posting_spool);
@@ -444,16 +422,16 @@ where
             &covered_terms,
         )?;
     }
-    replay_document_bigrams(
-        &documents_path,
-        &document_record_spool_path,
-        &block_records,
-        document_count,
-        &mut bigram_spool_writer,
-        &covered_terms,
-    )?;
+    for_each_text(index_path, |document, text| {
+        append_value_bigrams(
+            text,
+            document,
+            IndexedField::Text,
+            &mut bigram_spool_writer,
+            &covered_terms,
+        )
+    })?;
     bigram_spool_writer.finish()?;
-    fs::remove_file(&document_record_spool_path)?;
     write_bigram_indexes(
         index_path,
         bigram_spool.path(),
@@ -469,13 +447,13 @@ where
     } else {
         total_tokens as f32 / document_count as f32
     };
-    let mut manifest = Manifest {
-        schema_version: 7,
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
         documents: document_count,
         videos: videos.len() as u32,
         channels: channels.len() as u32,
         terms: term_count as u32,
-        blocks: block_records.len() as u32,
+        blocks: block_count,
         average_document_tokens,
         max_view_count: videos
             .iter()
@@ -492,20 +470,8 @@ where
             .map(|video| video.comment_count)
             .max()
             .unwrap_or(0),
-        files: generation_files(7)?
-            .iter()
-            .map(|name| {
-                Ok((
-                    (*name).to_string(),
-                    ManifestFile {
-                        bytes: fs::metadata(index_path.join(name))?.len(),
-                        blake3: String::new(),
-                    },
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?,
+        files: manifest_files(index_path, GENERATION_FILES.split_at(11).0)?,
     };
-    manifest.files = build_manifest_files(index_path, 7)?;
     let mut manifest_output = ColdWriter::create(&index_path.join(MANIFEST_FILE))?;
     serde_json::to_writer_pretty(&mut manifest_output, &manifest)?;
     manifest_output.finish()?;
@@ -580,138 +546,6 @@ fn for_each_corpus_line(
     Ok(())
 }
 
-fn flush_document_block(
-    output: &mut ColdWriter,
-    uncompressed: &mut Vec<u8>,
-    blocks: &mut Vec<BlockRecord>,
-) -> Result<()> {
-    let compressed = zstd::stream::encode_all(uncompressed.as_slice(), 3)?;
-    let offset = output.position();
-    output.write_all(&compressed)?;
-    blocks.push(BlockRecord {
-        offset,
-        compressed_length: compressed.len() as u32,
-        uncompressed_length: uncompressed.len() as u32,
-    });
-    uncompressed.clear();
-    Ok(())
-}
-
-fn write_metadata(
-    index_path: &Path,
-    document_count: u32,
-    document_record_spool: &Path,
-    blocks: &[BlockRecord],
-) -> Result<()> {
-    let mut output = ColdWriter::create(&index_path.join(METADATA_FILE))?;
-    let mut header = Vec::with_capacity(METADATA_PREFIX_BYTES);
-    write_header(&mut header, METADATA_MAGIC, document_count);
-    header.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
-    header.extend_from_slice(&0_u32.to_le_bytes());
-    output.write_all(&header)?;
-    std::io::copy(&mut ColdReader::open(document_record_spool)?, &mut output)?;
-    for block in blocks {
-        output.write_all(&block.offset.to_le_bytes())?;
-        output.write_all(&block.compressed_length.to_le_bytes())?;
-        output.write_all(&block.uncompressed_length.to_le_bytes())?;
-    }
-    output.finish()?;
-    Ok(())
-}
-
-fn write_document_record(output: &mut impl Write, document: DocumentRecord) -> Result<()> {
-    output.write_all(&document.block.to_le_bytes())?;
-    output.write_all(&document.offset.to_le_bytes())?;
-    output.write_all(&document.length.to_le_bytes())?;
-    output.write_all(&document.video.to_le_bytes())?;
-    output.write_all(&document.tokens.to_le_bytes())?;
-    output.write_all(&document.t_start_ms.to_le_bytes())?;
-    Ok(())
-}
-
-fn replay_document_bigrams(
-    documents_path: &Path,
-    records_path: &Path,
-    blocks: &[BlockRecord],
-    document_count: u32,
-    output: &mut ShardSpoolWriter,
-    covered_terms: &HashSet<&str>,
-) -> Result<()> {
-    #[derive(Deserialize)]
-    struct ReplayDocument<'a> {
-        #[serde(borrow)]
-        text: std::borrow::Cow<'a, str>,
-    }
-
-    let mut documents = ColdReader::open(documents_path)?;
-    let mut document_header = [0_u8; HEADER_BYTES];
-    documents.read_exact(&mut document_header)?;
-    if document_header[..8] != DOCUMENTS_MAGIC[..] {
-        return Err(Error::Corrupt(
-            "document block store has the wrong magic".to_string(),
-        ));
-    }
-    let mut records = BufReader::new(ColdReader::open(records_path)?);
-    let mut decoded_block_id = None;
-    let mut decoded_block = Vec::new();
-    let mut encoded = [0_u8; 24];
-    let mut next_block_offset = HEADER_BYTES as u64;
-
-    for document in 0..document_count {
-        records.read_exact(&mut encoded)?;
-        let block_id = u32::from_le_bytes(encoded[0..4].try_into().expect("block id bytes"));
-        let offset = u32::from_le_bytes(encoded[4..8].try_into().expect("offset bytes"));
-        let length = u32::from_le_bytes(encoded[8..12].try_into().expect("length bytes"));
-        if decoded_block_id != Some(block_id) {
-            let block = blocks
-                .get(block_id as usize)
-                .ok_or_else(|| Error::Corrupt("document block is out of bounds".to_string()))?;
-            if block.offset != next_block_offset {
-                return Err(Error::Corrupt(
-                    "document blocks are not contiguous".to_string(),
-                ));
-            }
-            let mut compressed = vec![0_u8; block.compressed_length as usize];
-            documents.read_exact(&mut compressed)?;
-            next_block_offset = next_block_offset
-                .checked_add(u64::from(block.compressed_length))
-                .ok_or_else(|| Error::Corrupt("document block range overflows".to_string()))?;
-            decoded_block.clear();
-            let decoder = zstd::stream::read::Decoder::new(compressed.as_slice())?;
-            decoder
-                .take(u64::from(block.uncompressed_length) + 1)
-                .read_to_end(&mut decoded_block)?;
-            if decoded_block.len() != block.uncompressed_length as usize {
-                return Err(Error::Corrupt(
-                    "decoded document block length does not match metadata".to_string(),
-                ));
-            }
-            decoded_block_id = Some(block_id);
-        }
-        let start = offset as usize;
-        let end = start
-            .checked_add(length as usize)
-            .ok_or_else(|| Error::Corrupt("document range overflows".to_string()))?;
-        let line = decoded_block
-            .get(start..end)
-            .ok_or_else(|| Error::Corrupt("document range is truncated".to_string()))?;
-        let source: ReplayDocument<'_> = serde_json::from_slice(line)?;
-        append_value_bigrams(
-            &source.text,
-            document,
-            IndexedField::Text,
-            output,
-            covered_terms,
-        )?;
-    }
-    if records.read(&mut [0_u8; 1])? != 0 {
-        return Err(Error::Corrupt(
-            "document record spool has trailing bytes".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 fn write_postings(
     index_path: &Path,
     posting_spool_directory: &Path,
@@ -747,23 +581,20 @@ fn write_postings(
     let mut position_offsets = Vec::with_capacity(position_offsets_count);
     let mut full_position_offsets = Vec::with_capacity(position_offsets_count);
     let mut lexicon = Vec::with_capacity(term_count);
-    let mut position_scratch = Vec::with_capacity(5);
     // Appends one field's postings and positions; returns the postings offset
     // and encoded length.
     let mut append = |list: &[BuildPosting]| -> Result<(u64, u32)> {
-        let encoded = encode_postings(list);
+        let encoded = encode_postings(
+            list.iter()
+                .map(|posting| (posting.id, u32::from(posting.frequency))),
+        );
         let offset = postings_position;
         postings.write_all(&encoded)?;
         postings_position += encoded.len() as u64;
         position_offsets.push(positions_position);
         full_position_offsets.push(full_positions_position);
-        let (first_bytes, remaining_bytes) = write_position_lists(
-            list,
-            position_spool,
-            &mut positions,
-            &mut full_positions,
-            &mut position_scratch,
-        )?;
+        let (first_bytes, remaining_bytes) =
+            write_position_lists(list, position_spool, &mut positions, &mut full_positions)?;
         positions_position = positions_position
             .checked_add(first_bytes)
             .ok_or_else(|| Error::Corrupt("positions file exceeds u32 length".to_string()))?;
@@ -1447,9 +1278,8 @@ fn write_position_lists(
     spool: &MappedFile,
     first_positions: &mut impl Write,
     remaining_positions: &mut impl Write,
-    scratch: &mut Vec<u8>,
 ) -> Result<(u32, u32)> {
-    let mut first_bytes = 0_u32;
+    let mut first = Vec::with_capacity(postings.len());
     let mut remaining_bytes = 0_u32;
     for posting in postings {
         let start = HEADER_BYTES
@@ -1463,16 +1293,7 @@ fn write_position_lists(
             .get(start..end)
             .ok_or_else(|| Error::Corrupt("position spool range is out of bounds".to_string()))?;
         let mut cursor = 0_usize;
-        let first = read_varint(encoded, &mut cursor, encoded.len())?;
-
-        scratch.clear();
-        write_varint(first, scratch);
-        first_positions.write_all(scratch)?;
-        first_bytes = first_bytes
-            .checked_add(u32::try_from(scratch.len()).map_err(|_| {
-                Error::Corrupt("encoded first position exceeds u32 length".to_string())
-            })?)
-            .ok_or_else(|| Error::Corrupt("first position stream exceeds 4 GiB".to_string()))?;
+        first.push(read_varint(encoded, &mut cursor, encoded.len())?);
 
         let remaining = &encoded[cursor..];
         remaining_positions.write_all(remaining)?;
@@ -1482,23 +1303,11 @@ fn write_position_lists(
             })?)
             .ok_or_else(|| Error::Corrupt("remaining position stream exceeds 4 GiB".to_string()))?;
     }
+    let first = byte_column::encode(first);
+    first_positions.write_all(&first)?;
+    let first_bytes = u32::try_from(first.len())
+        .map_err(|_| Error::Corrupt("first position stream exceeds 4 GiB".to_string()))?;
     Ok((first_bytes, remaining_bytes))
-}
-
-fn encode_postings(postings: &[BuildPosting]) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(postings.len().saturating_mul(3));
-    let mut previous = 0_u32;
-    for (index, posting) in postings.iter().enumerate() {
-        let delta = if index == 0 {
-            posting.id
-        } else {
-            posting.id - previous
-        };
-        write_varint(delta, &mut encoded);
-        write_varint(u32::from(posting.frequency), &mut encoded);
-        previous = posting.id;
-    }
-    encoded
 }
 
 fn write_lexicon(index_path: &Path, entries: &[LexiconBuildEntry]) -> Result<()> {

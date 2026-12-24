@@ -624,6 +624,108 @@ describe("scheduled search availability", () => {
   });
 });
 
+describe("on-demand reader", () => {
+  function onDemand(lease: Record<string, unknown> = {}) {
+    const reader = {
+      wake: vi.fn().mockResolvedValue(undefined),
+      settle: vi.fn().mockResolvedValue(undefined),
+      resting: vi.fn().mockResolvedValue(false),
+      ...lease,
+    };
+    const env = testEnv({
+      SEARCH_SCHEDULE_MODE: "on_demand",
+      READER_LEASE: { getByName: () => reader },
+    });
+    return { reader, env };
+  }
+  const answers = (respond: () => Response) =>
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async () => respond()),
+    );
+  const page = (path: string, headers: Record<string, string> = {}) =>
+    new Request(`https://search.pronsh.dev${path}`, { headers });
+
+  test.each<[string, Request]>([
+    ["opening a page", page("/", { "Sec-Fetch-Dest": "document" })],
+    ["a search", page("/api/search?q=rust")],
+    ["a versioned search", page("/api/v1/search?q=rust")],
+    ["a transcript", page("/api/videos/dQw4w9WgXcQ/transcript")],
+    ["a shared moment", page("/s/dQw4w9WgXcQ?t=5")],
+    ["returning to an open page", new Request(page("/api/visits"), { method: "POST" })],
+  ])("%s wakes the reader", async (_name, request) => {
+    answers(() => Response.json({}));
+    const { reader, env } = onDemand();
+    await fetchWorker(request, env);
+    expect(reader.wake).toHaveBeenCalled();
+  });
+
+  test.each<[string, Request]>([
+    ["a background poll", page("/api/availability")],
+    ["the creator list", page("/api/youtubers")],
+    ["the index status", page("/api/index-status")],
+    ["a prefetch", page("/", { "Sec-Fetch-Dest": "document", "Sec-Purpose": "prefetch" })],
+    ["a crawler without fetch metadata", page("/")],
+  ])("%s lets it sleep", async (_name, request) => {
+    answers(() => Response.json({}));
+    const { reader, env } = onDemand();
+    await fetchWorker(request, env);
+    expect(reader.wake).not.toHaveBeenCalled();
+  });
+
+  test("a search is answered without waiting for the lease", async () => {
+    answers(() => Response.json({ query: "rust" }));
+    const woken = Promise.withResolvers<void>();
+    const { env } = onDemand({ wake: () => woken.promise });
+    const ctx = createExecutionContext();
+    const response = await worker.fetch(page("/api/search?q=rust"), env, ctx);
+    expect(await response.json()).toMatchObject({ query: "rust" });
+    woken.resolve();
+    await waitOnExecutionContext(ctx);
+  });
+
+  test("a search survives a broken lease", async () => {
+    answers(() => Response.json({ query: "rust" }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const { env } = onDemand({ wake: () => Promise.reject(new Error("lease down")) });
+    expect((await fetchWorker(page("/api/search?q=rust"), env)).status).toBe(200);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("reader_lease_failed"));
+  });
+
+  test("a search that found no reader has the lease checked against Fly", async () => {
+    answers(() => Response.json({ error: "unreachable" }, { status: 502 }));
+    const { reader, env } = onDemand();
+    expect((await fetchWorker(page("/api/search?q=rust"), env)).status).toBe(502);
+    expect(reader.settle).toHaveBeenCalledOnce();
+  });
+
+  test("a sleeping reader counts as ready without being asked", async () => {
+    answers(() => new Response(null, { status: 503 }));
+    const { env } = onDemand({ resting: () => Promise.resolve(true) });
+    const response = await fetchWorker(page("/api/availability"), env);
+    expect(await response.json()).toMatchObject({
+      status: "ready",
+      search_enabled: true,
+      schedule_policy: "always_on",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test("an awake but unhealthy reader is not called ready", async () => {
+    answers(() => new Response(null, { status: 503 }));
+    const response = await fetchWorker(page("/api/availability"), onDemand().env);
+    expect(await response.json()).toMatchObject({ search_enabled: false });
+  });
+
+  test("the five-minute cron settles the lease and nothing else", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    const { reader, env } = onDemand();
+    await worker.scheduled(scheduledController("*/5 * * * *", "2026-07-27T07:00:00Z"), env);
+    expect(reader.settle).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 type WakeMessage = {
   reason: "index-request" | "scheduled-repair" | "availability-open";
 };
