@@ -114,3 +114,65 @@ fn short_lists_walk_without_checkpoints() {
             .is_none()
     );
 }
+
+#[test]
+fn short_forward_gaps_match_the_full_walk() {
+    let (_root, engine) = skip_fixture();
+    let streams = text_streams(&engine, "the");
+    let entries: Arc<[skips::SkipEntry]> =
+        skips::build_skip_entries(streams, 3).expect("skips").into();
+    // Consecutive IDs, a one-interval gap, a gap just past the interval, and
+    // a repeated target all have to return the same postings as a cursor
+    // that never consults checkpoints.
+    let mut targets = (0..200).collect::<Vec<u32>>();
+    targets.extend([0, 64, 65, 129, 130, 199, 199, 250]);
+    assert_eq!(
+        walk(
+            PositionedPostingCursor::new(streams, Some(entries)),
+            &targets
+        ),
+        walk(PositionedPostingCursor::new(streams, None), &targets),
+    );
+}
+
+#[test]
+fn targets_inside_the_next_checkpoint_match_the_full_walk() {
+    let (_root, engine) = skip_fixture();
+    let streams = text_streams(&engine, "the");
+    let entries: Arc<[skips::SkipEntry]> = skips::build_skip_entries(streams, 64)
+        .expect("skips")
+        .into();
+    assert_eq!(
+        entries.first().map(|entry| entry.postings.decoded),
+        Some(64)
+    );
+    for stride in [1, 2, 7, 15, 63, 64, 65] {
+        let targets = (0..220).step_by(stride).collect::<Vec<u32>>();
+        assert_eq!(
+            walk(
+                PositionedPostingCursor::new(streams, Some(Arc::clone(&entries))),
+                &targets
+            ),
+            walk(PositionedPostingCursor::new(streams, None), &targets),
+            "stride={stride}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_target_matches_the_unskipped_walk() {
+    let (_root, engine) = skip_fixture();
+    let streams = text_streams(&engine, "the");
+    let entries: Arc<[skips::SkipEntry]> =
+        skips::build_skip_entries(streams, 3).expect("skips").into();
+    // `resume` cannot rewind, so a repeated target continues forward on both
+    // the checkpoint cursor and the plain walk. The two still have to agree.
+    let targets = [40, 40, 40, 41, 105, 105, 170];
+    assert_eq!(
+        walk(
+            PositionedPostingCursor::new(streams, Some(entries)),
+            &targets
+        ),
+        walk(PositionedPostingCursor::new(streams, None), &targets),
+    );
+}

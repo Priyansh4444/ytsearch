@@ -188,7 +188,16 @@ impl<'a> PositionedPostingCursor<'a> {
         target: u32,
         positions: &mut Vec<u32>,
     ) -> Result<Option<u32>> {
-        self.seek_before(target);
+        // Phrase and proximity walks usually land before the next checkpoint.
+        // `seek_before` would binary-search the skip table and then fail to
+        // resume, because this cursor is already past that checkpoint. One
+        // load of the next checkpoint is enough to see that the target is
+        // still inside the current interval; walking then finds it. A target
+        // past that checkpoint still seeks. Backward targets keep the
+        // previous path: `resume` cannot rewind.
+        if !self.target_is_before_next_checkpoint(target) {
+            self.seek_before(target);
+        }
         while let Some(id) = self.postings.next()? {
             let frequency = self.postings.frequency()?;
             if id >= target {
@@ -202,6 +211,29 @@ impl<'a> PositionedPostingCursor<'a> {
         self.remaining_positions.finish()?;
         positions.clear();
         Ok(None)
+    }
+
+    /// `true` when walking forward will reach `target` before the next skip
+    /// checkpoint, so a skip-table search cannot help.
+    fn target_is_before_next_checkpoint(&self, target: u32) -> bool {
+        let Some(current) = self.postings.last() else {
+            return false;
+        };
+        if current >= target {
+            return false;
+        }
+        let Some(skips) = self.skips.as_deref() else {
+            return true;
+        };
+        let Some(interval) = skips.first().map(|entry| entry.postings.decoded) else {
+            return true;
+        };
+        let Some(next) = self.postings.decoded().checked_div(interval) else {
+            return false;
+        };
+        skips
+            .get(widen(next))
+            .is_none_or(|entry| entry.postings.id >= target)
     }
 }
 
