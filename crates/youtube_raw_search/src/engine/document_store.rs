@@ -132,11 +132,11 @@ struct Head {
 
 /// What a line does not share with its head.
 struct OwnFields<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
     start_ms: u32,
     duration_ms: u32,
-    previous_text: &'a str,
-    next_text: Option<&'a str>,
+    previous_text: Cow<'a, str>,
+    next_text: Option<Cow<'a, str>>,
 }
 
 impl Head {
@@ -161,26 +161,47 @@ impl Head {
 
     /// The line of `document`. Sets every field that varies, so nothing of a
     /// line read before from the same head remains.
-    fn line(&mut self, document: u32, own: &OwnFields<'_>) -> Option<&Map<String, Value>> {
+    fn line(&mut self, document: u32, own: OwnFields<'_>) -> Option<&Map<String, Value>> {
         let distance = u64::from(document.checked_sub(self.document)?);
         let sequence = self.sequence.checked_add(distance)?;
-        let mut set = |field: &str, value: Value| self.fields.insert(field.to_string(), value);
-        set("id", format!("{}{sequence}", self.id_prefix).into());
-        set("sequence", sequence.into());
-        set("text", own.text.into());
-        set("t_start_ms", own.start_ms.into());
-        set(
+        // The parsed head already owns these keys. Replacing the value in
+        // place avoids a fresh `String` key on every derived line. Owned
+        // neighbour texts move into the map instead of being copied again.
+        set_field(
+            &mut self.fields,
+            "id",
+            format!("{}{sequence}", self.id_prefix).into(),
+        );
+        set_field(&mut self.fields, "sequence", sequence.into());
+        set_field(&mut self.fields, "text", own.text.into_owned().into());
+        set_field(&mut self.fields, "t_start_ms", own.start_ms.into());
+        set_field(
+            &mut self.fields,
             "t_end_ms",
             u64::from(own.start_ms)
                 .saturating_add(own.duration_ms.into())
                 .into(),
         );
-        set("prev_text", own.previous_text.into());
+        set_field(
+            &mut self.fields,
+            "prev_text",
+            own.previous_text.into_owned().into(),
+        );
         match own.next_text {
-            Some(text) => _ = set("next_text", text.into()),
-            None => _ = self.fields.remove("next_text"),
+            Some(text) => set_field(&mut self.fields, "next_text", text.into_owned().into()),
+            None => {
+                let _ = self.fields.remove("next_text");
+            }
         }
         Some(&self.fields)
+    }
+}
+
+fn set_field(fields: &mut Map<String, Value>, field: &str, value: Value) {
+    if let Some(slot) = fields.get_mut(field) {
+        *slot = value;
+    } else {
+        fields.insert(field.to_owned(), value);
     }
 }
 
@@ -545,12 +566,12 @@ impl RawSearchEngine {
         };
         head.line(
             document,
-            &OwnFields {
-                text: &text,
+            OwnFields {
+                text: Cow::Owned(text),
                 start_ms: record.t_start_ms,
                 duration_ms,
-                previous_text: &previous_text,
-                next_text: next_text.as_deref(),
+                previous_text: Cow::Owned(previous_text),
+                next_text,
             },
         )
         .ok_or_else(corrupt)?;
@@ -700,12 +721,12 @@ impl DocumentStoreWriter {
         let duration_ms = u32::try_from(end_ms.checked_sub(u64::from(start_ms))?).ok()?;
         let rebuilt = head.line(
             document,
-            &OwnFields {
-                text: &line.text,
+            OwnFields {
+                text: Cow::Borrowed(&line.text),
                 start_ms,
                 duration_ms,
-                previous_text: &self.previous_text,
-                next_text,
+                previous_text: Cow::Borrowed(&self.previous_text),
+                next_text: next_text.map(Cow::Borrowed),
             },
         )?;
         (*rebuilt == line.fields).then_some((head.document, duration_ms))

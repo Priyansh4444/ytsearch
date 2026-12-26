@@ -90,6 +90,25 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Facts
 
+Measured 2026-12-26 on a 400,000-document synthetic schema-10 index (8,000
+videos, accelerated), release readers, 330 mixed requests. Hardware
+`cycles`/`instructions` were unavailable on this VM; `task-clock` and wall time
+were used. An A/A run of the baseline agreed within 0.5% on mixed `task-clock`.
+
+- Walking a positional cursor when the next target still lies before the next
+  skip checkpoint, reusing derived-line JSON keys, moving owned neighbour texts
+  into the hit map, and scanning highlight tokens without a hash set cut mixed
+  `task-clock` from 64396 ms to 63263 ms (0.982x). Relevance-only `task-clock`
+  was 0.953x (22888 ms to 21812 ms) and the under-50k exact subset was 0.966x.
+  Mixed wall time was 0.992x. All 330 captured responses and 652 adversarial
+  requests matched the baseline.
+- Heaptrack over generation open plus two mixed passes of those 330 requests
+  fell from 2,964,007 allocations to 2,603,377. Temporary allocations fell from
+  444,849 to 239,178. Peak heap stayed 7.80 MB. Reader peak RSS after one mixed
+  pass went from 65,108 kB to 65,776 kB.
+- A warm rebuild of the same 400,000-document corpus went from 24,352 ms to
+  23,798 ms. Peak builder RSS stayed about 64 MB.
+
 Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
 index:
 

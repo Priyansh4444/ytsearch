@@ -1113,7 +1113,6 @@ pub(super) fn highlighted_snippet(
     terms: &[String],
     maximum_chars: usize,
 ) -> Option<String> {
-    let terms = terms.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut matches = Vec::new();
     let mut token_start = None;
     let mut token = String::new();
@@ -1127,7 +1126,7 @@ pub(super) fn highlighted_snippet(
             continue;
         }
         if let Some(start) = token_start.take()
-            && terms.contains(token.as_str())
+            && terms.iter().any(|term| term == &token)
         {
             matches.push((start, index));
         }
@@ -1159,22 +1158,21 @@ pub(super) fn highlighted_snippet(
 }
 
 pub(super) fn matched_highlight_terms(value: &str, groups: &[Vec<String>]) -> Vec<String> {
-    let present = ordered_token_slices(value)
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let present = ordered_token_slices(value);
+    let has = |term: &str| present.iter().any(|token| token == term);
     let mut selected = Vec::with_capacity(groups.len());
     for group in groups {
         let Some(original) = group.first() else {
             continue;
         };
-        if present.contains(original.as_str()) {
+        if has(original) {
             if !selected.contains(original) {
                 selected.push(original.clone());
             }
             continue;
         }
         for alternative in &group[1..] {
-            if present.contains(alternative.as_str()) && !selected.contains(alternative) {
+            if has(alternative) && !selected.contains(alternative) {
                 selected.push(alternative.clone());
             }
         }
