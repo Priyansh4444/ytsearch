@@ -11,17 +11,22 @@
 //!    document IDs (its size set by `plan-bounds.bin`) has an upper bound on
 //!    its best rank: the exact mask its exact alternatives allow, and the sum
 //!    of each alternative's maximum contribution in the window. Windows whose
-//!    bound cannot beat the current `required`-th group are never scored. For
-//!    field sorts, the groups are the leading matched videos by that field,
-//!    ties included.
+//!    bound cannot beat the current `required`-th group are never scored.
+//!    A multi-term window bound is the sum of each plan's own maximum, which
+//!    overstates the conjunction whenever those maxima fall on different
+//!    documents. After the seed windows establish a threshold, a surviving
+//!    multi-term window therefore scores only the documents whose own
+//!    block-maximum bound can still reach that threshold. For field sorts,
+//!    the groups are the leading matched videos by that field, ties included.
 //! 3. Those groups completed from all of their documents with the scan's own
 //!    streams, so scores, hits, and moments are the scan's.
 //!
-//! Exactness argument for (2): a group's best rank over scored windows never
+//! Exactness argument for (2): a group's best rank over scored documents never
 //! exceeds its true rank, so the `required`-th best partial rank θ never
-//! exceeds the true one. A skipped window's documents rank below θ, so no
-//! group reaching θ has an unscored document that changes its rank, and no
-//! group below θ can rise to it.
+//! exceeds the true one. A skipped window's documents rank below θ, and a
+//! skipped document's block-maximum bound also ranks below θ, so no group
+//! reaching θ has an unscored document that changes its rank, and no group
+//! below θ can rise to it.
 
 use super::conjunction::TermPlan;
 use super::*;
@@ -42,6 +47,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// (scored, candidate) windows of this thread's last relevance ranking.
     pub(super) static LAST_RELEVANCE_WINDOWS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    /// (scored, matched) documents of this thread's last relevance ranking.
+    pub(super) static LAST_RELEVANCE_DOCUMENTS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -514,6 +522,8 @@ impl RawSearchEngine {
         let required = offset.saturating_add(limit);
         let page_videos = match order {
             GroupOrder::Relevance => {
+                #[cfg(test)]
+                LAST_RELEVANCE_DOCUMENTS.set((0, 0));
                 let ranked = self.relevance_leading_videos(plans, analysis, required)?;
                 ranked.into_iter().skip(offset).take(limit).collect()
             }
@@ -601,76 +611,21 @@ impl RawSearchEngine {
                 shared.fetch_max(rank.encode(), std::sync::atomic::Ordering::Relaxed);
             }
         };
+        let document_bounds = self.relevance_document_bounds(plans)?;
         let partitions = self.scan_document_partitions(|range| {
-            let mut best: Vec<Option<GroupRank>> = vec![None; self.inner.videos.len()];
-            let (mut scored, mut candidates) = (0_usize, 0_usize);
-            if range.is_empty() {
-                return Ok((best, scored, candidates));
-            }
-            let clip = |window: usize| {
-                let documents = window_range(window);
-                documents.start.max(range.start)..documents.end.min(range.end)
-            };
-            let first = (range.start / window_documents) as usize;
-            let last = ((range.end - 1) / window_documents) as usize;
-            let score = |streams: &mut [conjunction::StreamingTermPlan<'_>],
-                         best: &mut [Option<GroupRank>],
-                         documents: std::ops::Range<u32>|
-             -> Result<()> {
-                self.visit_seeking_range(streams, documents, |candidate, record| {
-                    let rank = GroupRank::of(candidate);
-                    let slot = &mut best[record.video as usize];
-                    if slot.is_none_or(|current| rank.cmp(current).is_gt()) {
-                        *slot = Some(rank);
-                    }
-                    Ok(())
-                })
-            };
-            let own_seeds = seeds
-                .iter()
-                .copied()
-                .filter(|window| (first..=last).contains(window))
-                .collect::<Vec<_>>();
-            let mut streams = self.seeking_streams(plans)?;
-            for &window in &own_seeds {
-                score(&mut streams, &mut best, clip(window))?;
-                scored += 1;
-            }
-            let mut local = required_rank(&best, required);
-            publish(local);
-            let mut streams = self.seeking_streams(plans)?;
-            let mut since_refresh = 0;
-            for window in first..=last {
-                let documents = clip(window);
-                if !analysis.matched.any_in(documents.clone()) {
-                    continue;
-                }
-                candidates += 1;
-                if own_seeds.binary_search(&window).is_ok() {
-                    continue;
-                }
-                let global = GroupRank::decode(shared.load(std::sync::atomic::Ordering::Relaxed));
-                let threshold = match (local, global) {
-                    (Some(local), Some(global)) => Some(if local.cmp(global).is_ge() {
-                        local
-                    } else {
-                        global
-                    }),
-                    (local, global) => local.or(global),
-                };
-                if threshold.is_some_and(|threshold| cannot_reach(window, threshold)) {
-                    continue;
-                }
-                score(&mut streams, &mut best, documents)?;
-                scored += 1;
-                since_refresh += 1;
-                if since_refresh == refresh_windows {
-                    local = required_rank(&best, required);
-                    publish(local);
-                    since_refresh = 0;
-                }
-            }
-            Ok((best, scored, candidates))
+            self.rank_relevance_partition(
+                range,
+                plans,
+                analysis,
+                required,
+                refresh_windows,
+                &seeds,
+                &window_range,
+                &cannot_reach,
+                &shared,
+                &publish,
+                document_bounds.as_ref(),
+            )
         })?;
         let mut best: Vec<Option<GroupRank>> = vec![None; self.inner.videos.len()];
         let (mut scored_windows, mut candidate_windows) = (0, 0);
@@ -786,6 +741,390 @@ impl RawSearchEngine {
                 })
             })
             .collect()
+    }
+}
+
+/// Per-alternative upper bounds for one document of a broad conjunction.
+struct AlternativeScoreBound {
+    text: DocumentBits,
+    blocks: Vec<super::accelerators::BlockBound>,
+    /// IDF × text weight × alternative multiplier. Zero when the query
+    /// does not search transcript text.
+    text_constant: f64,
+    /// Exact title contribution of each video, or zero.
+    title: Vec<f32>,
+    exact_mask: u8,
+}
+
+/// Read-only conjunction bounds shared by every scan partition.
+pub(super) struct ConjunctionScoreBounds {
+    alternatives: Vec<AlternativeScoreBound>,
+}
+
+impl ConjunctionScoreBounds {
+    pub(super) fn cursors(&self) -> Vec<usize> {
+        vec![0; self.alternatives.len()]
+    }
+
+    /// Upper bound on `document`'s conjunction score, and the exact mask
+    /// that score would carry. `cursors` advance with ascending documents.
+    pub(super) fn document_bound(
+        &self,
+        document: u32,
+        video: u32,
+        cursors: &mut [usize],
+    ) -> Result<(u8, f64)> {
+        let mut mask = 0_u8;
+        let mut score = 0.0_f64;
+        for (alternative, cursor) in self.alternatives.iter().zip(cursors.iter_mut()) {
+            let mut matched = false;
+            if alternative.text.contains(document) {
+                matched = true;
+                while alternative
+                    .blocks
+                    .get(*cursor)
+                    .is_some_and(|block| block.last_document < document)
+                {
+                    *cursor = cursor.saturating_add(1);
+                }
+                let Some(block) = alternative.blocks.get(*cursor) else {
+                    return Err(Error::Corrupt(
+                        "text match has no accelerator block bound".to_string(),
+                    ));
+                };
+                if block.last_document < document {
+                    return Err(Error::Corrupt(
+                        "accelerator block bound precedes its document".to_string(),
+                    ));
+                }
+                score = alternative
+                    .text_constant
+                    .mul_add(f64::from(block.max_factor), score);
+            }
+            if let Some(title) = usize::try_from(video)
+                .ok()
+                .and_then(|video| alternative.title.get(video))
+                .copied()
+                && title > 0.0
+            {
+                matched = true;
+                score += f64::from(title);
+            }
+            if matched {
+                mask |= alternative.exact_mask;
+            }
+        }
+        Ok((mask, score))
+    }
+}
+
+fn bound_cursors(bounds: Option<&ConjunctionScoreBounds>) -> Vec<usize> {
+    bounds
+        .map(ConjunctionScoreBounds::cursors)
+        .unwrap_or_default()
+}
+
+impl RawSearchEngine {
+    /// Ranks one document partition for a broad relevance page.
+    #[allow(clippy::too_many_arguments)]
+    fn rank_relevance_partition<R, C, P>(
+        &self,
+        range: std::ops::Range<u32>,
+        plans: &[TermPlan],
+        analysis: &BroadAnalysis,
+        required: usize,
+        refresh_windows: usize,
+        seeds: &[usize],
+        window_range: &R,
+        cannot_reach: &C,
+        shared: &std::sync::atomic::AtomicU64,
+        publish: &P,
+        document_bounds: Option<&ConjunctionScoreBounds>,
+    ) -> Result<(Vec<Option<GroupRank>>, usize, usize)>
+    where
+        R: Fn(usize) -> std::ops::Range<u32>,
+        C: Fn(usize, GroupRank) -> bool,
+        P: Fn(Option<GroupRank>),
+    {
+        let mut best: Vec<Option<GroupRank>> = vec![None; self.inner.videos.len()];
+        let (mut scored, mut candidates) = (0_usize, 0_usize);
+        if range.is_empty() {
+            return Ok((best, scored, candidates));
+        }
+        let window_documents = analysis.window_documents;
+        let clip = |window: usize| {
+            let documents = window_range(window);
+            documents.start.max(range.start)..documents.end.min(range.end)
+        };
+        let first = (range.start / window_documents) as usize;
+        let last = ((range.end - 1) / window_documents) as usize;
+        let score = |streams: &mut [conjunction::StreamingTermPlan<'_>],
+                     best: &mut [Option<GroupRank>],
+                     documents: std::ops::Range<u32>|
+         -> Result<()> {
+            self.visit_seeking_range(streams, documents, |candidate, record| {
+                let rank = GroupRank::of(candidate);
+                let slot = &mut best[record.video as usize];
+                if slot.is_none_or(|current| rank.cmp(current).is_gt()) {
+                    *slot = Some(rank);
+                }
+                Ok(())
+            })
+        };
+        let own_seeds = seeds
+            .iter()
+            .copied()
+            .filter(|window| (first..=last).contains(window))
+            .collect::<Vec<_>>();
+        let mut streams = self.seeking_streams(plans)?;
+        for &window in &own_seeds {
+            score(&mut streams, &mut best, clip(window))?;
+            scored = scored.saturating_add(1);
+        }
+        let mut local = required_rank(&best, required);
+        publish(local);
+        let mut streams = self.seeking_streams(plans)?;
+        let mut cursors = bound_cursors(document_bounds);
+        let mut since_refresh = 0_usize;
+        for window in first..=last {
+            let documents = clip(window);
+            if !analysis.matched.any_in(documents.clone()) {
+                continue;
+            }
+            candidates = candidates.saturating_add(1);
+            if own_seeds.binary_search(&window).is_ok() {
+                continue;
+            }
+            let global = GroupRank::decode(shared.load(std::sync::atomic::Ordering::Relaxed));
+            let threshold = match (local, global) {
+                (Some(local), Some(global)) => Some(if local.cmp(global).is_ge() {
+                    local
+                } else {
+                    global
+                }),
+                (local, global) => local.or(global),
+            };
+            if threshold.is_some_and(|threshold| cannot_reach(window, threshold)) {
+                continue;
+            }
+            self.score_relevance_window(
+                &mut streams,
+                &mut best,
+                document_bounds,
+                &mut cursors,
+                &analysis.matched,
+                documents,
+                threshold,
+                &score,
+            )?;
+            scored = scored.saturating_add(1);
+            since_refresh = since_refresh.saturating_add(1);
+            if since_refresh == refresh_windows {
+                local = required_rank(&best, required);
+                publish(local);
+                since_refresh = 0;
+            }
+        }
+        Ok((best, scored, candidates))
+    }
+
+    fn relevance_document_bounds(
+        &self,
+        plans: &[TermPlan],
+    ) -> Result<Option<ConjunctionScoreBounds>> {
+        (plans.len() >= 2)
+            .then(|| self.conjunction_score_bounds(plans))
+            .transpose()
+    }
+
+    /// Scores one surviving relevance window. Multi-term windows score only
+    /// documents whose block-maximum bound can still reach `threshold`.
+    #[allow(clippy::too_many_arguments)]
+    fn score_relevance_window<F>(
+        &self,
+        streams: &mut [conjunction::StreamingTermPlan<'_>],
+        best: &mut [Option<GroupRank>],
+        bounds: Option<&ConjunctionScoreBounds>,
+        cursors: &mut [usize],
+        matched: &DocumentBits,
+        documents: std::ops::Range<u32>,
+        threshold: Option<GroupRank>,
+        score: &F,
+    ) -> Result<()>
+    where
+        F: Fn(
+            &mut [conjunction::StreamingTermPlan<'_>],
+            &mut [Option<GroupRank>],
+            std::ops::Range<u32>,
+        ) -> Result<()>,
+    {
+        if let (Some(bounds), Some(threshold)) = (bounds, threshold) {
+            self.score_competitive_documents(
+                streams, best, bounds, cursors, matched, documents, threshold,
+            )
+        } else {
+            score(streams, best, documents)
+        }
+    }
+
+    pub(super) fn conjunction_score_bounds(
+        &self,
+        plans: &[TermPlan],
+    ) -> Result<ConjunctionScoreBounds> {
+        let (Some(accelerators), Some(bitmaps)) = (
+            self.inner.accelerators.as_ref(),
+            self.inner.bitmaps.as_ref(),
+        ) else {
+            return Err(Error::Corrupt("accelerators are missing".to_string()));
+        };
+        let documents = self.inner.manifest.documents;
+        let mut alternatives = Vec::new();
+        for plan in plans {
+            for alternative in &plan.alternatives {
+                let mut text = DocumentBits::new(documents);
+                if alternative.fields.text && alternative.entry.text_frequency > 0 {
+                    if let Some(words) = bitmaps.words(alternative.entry.term, IndexedField::Text) {
+                        for (index, bits) in words.enumerate() {
+                            let mut bits = bits;
+                            while bits != 0 {
+                                let bit = bits.trailing_zeros();
+                                bits &= bits.wrapping_sub(1);
+                                let document = u32::try_from(index)
+                                    .unwrap_or(u32::MAX)
+                                    .saturating_mul(64)
+                                    .saturating_add(bit);
+                                if document < documents {
+                                    text.set(document);
+                                }
+                            }
+                        }
+                    } else {
+                        let mut postings = self
+                            .inner
+                            .postings(alternative.entry, IndexedField::Text)?
+                            .cursor();
+                        while let Some(document) = postings.next()? {
+                            text.set(document);
+                        }
+                    }
+                }
+                let mut title = vec![0.0_f32; self.inner.videos.len()];
+                if alternative.fields.title {
+                    for (video, score) in self.title_video_scores(alternative)? {
+                        if let Some(slot) = usize::try_from(video)
+                            .ok()
+                            .and_then(|video| title.get_mut(video))
+                        {
+                            *slot = score;
+                        }
+                    }
+                }
+                let blocks = match accelerators.blocks(alternative.entry.term)? {
+                    Some(blocks) => blocks,
+                    None if alternative.fields.text && alternative.entry.text_frequency > 0 => {
+                        vec![self.full_list_block_bound(alternative.entry)?]
+                    }
+                    None => Vec::new(),
+                };
+                let text_constant = if alternative.fields.text {
+                    f64::from(self.alternative_idf(alternative.entry))
+                        * f64::from(TEXT_QUERY_WEIGHT)
+                        * f64::from(alternative.score_multiplier)
+                } else {
+                    0.0
+                };
+                alternatives.push(AlternativeScoreBound {
+                    text,
+                    blocks,
+                    text_constant,
+                    title,
+                    exact_mask: alternative.fields.exact_mask,
+                });
+            }
+        }
+        Ok(ConjunctionScoreBounds { alternatives })
+    }
+
+    /// One bound covering every posting, for a list too short for block
+    /// maxima. The factor is the list's own maximum, so it stays an upper
+    /// bound for every document in the list.
+    fn full_list_block_bound(&self, entry: TermEntry) -> Result<super::accelerators::BlockBound> {
+        let mut postings = self.inner.postings(entry, IndexedField::Text)?.cursor();
+        let average = self.inner.manifest.average_document_tokens;
+        let mut max_factor = 0.0_f32;
+        let mut last_document = 0_u32;
+        while let Some(document) = postings.next()? {
+            let tokens = self.inner.metadata.document_tokens(document)?;
+            max_factor = max_factor.max(super::accelerators::score_factor(
+                postings.frequency()?,
+                tokens,
+                average,
+                postings.first_position()?,
+            ));
+            last_document = document;
+        }
+        Ok(super::accelerators::BlockBound {
+            last_document,
+            max_factor,
+        })
+    }
+
+    /// Scores the documents in `documents` whose block-maximum bound can
+    /// still reach `threshold`. Skipped documents cannot change the page:
+    /// their bound rank is below the current `required`-th group.
+    #[allow(clippy::too_many_arguments)]
+    fn score_competitive_documents(
+        &self,
+        streams: &mut [conjunction::StreamingTermPlan<'_>],
+        best: &mut [Option<GroupRank>],
+        bounds: &ConjunctionScoreBounds,
+        cursors: &mut [usize],
+        matched: &DocumentBits,
+        documents: std::ops::Range<u32>,
+        threshold: GroupRank,
+    ) -> Result<()> {
+        for document in matched.ones_in(documents) {
+            #[cfg(test)]
+            {
+                let (scored, matched_documents) = LAST_RELEVANCE_DOCUMENTS.get();
+                LAST_RELEVANCE_DOCUMENTS.set((scored, matched_documents.saturating_add(1)));
+            }
+            let video = self.inner.metadata.document(document)?.video;
+            let (mask, score) = bounds.document_bound(document, video, cursors)?;
+            let tokens = u8::try_from(mask.count_ones()).unwrap_or(u8::MAX);
+            let bound_rank = (tokens, mask);
+            let threshold_rank = (threshold.exact_tokens, threshold.exact_mask);
+            let cannot_reach = bound_rank < threshold_rank
+                || (bound_rank == threshold_rank
+                    && (score * BOUND_MARGIN).total_cmp(&f64::from(threshold.score))
+                        == std::cmp::Ordering::Less);
+            if cannot_reach {
+                continue;
+            }
+            self.visit_seeking_range(
+                streams,
+                document..document.saturating_add(1),
+                |candidate, record| {
+                    #[cfg(test)]
+                    {
+                        let (scored, matched_documents) = LAST_RELEVANCE_DOCUMENTS.get();
+                        LAST_RELEVANCE_DOCUMENTS.set((scored.saturating_add(1), matched_documents));
+                    }
+                    let rank = GroupRank::of(candidate);
+                    let slot = best.get_mut(usize::try_from(record.video).unwrap_or(usize::MAX));
+                    let Some(slot) = slot else {
+                        return Err(Error::Corrupt(
+                            "scored video is outside the video table".to_string(),
+                        ));
+                    };
+                    if slot.is_none_or(|current| rank.cmp(current).is_gt()) {
+                        *slot = Some(rank);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
     }
 }
 
