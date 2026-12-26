@@ -159,6 +159,7 @@ impl<'a> PositionedPostingCursor<'a> {
             postings: streams.postings.cursor(),
             remaining_positions: PositionCursor::new(streams.remaining_positions),
             skips,
+            skip_floor: 0,
         }
     }
 
@@ -172,13 +173,30 @@ impl<'a> PositionedPostingCursor<'a> {
 
     /// Jumps to the last checkpoint whose postings all precede `target`.
     fn seek_before(&mut self, target: u32) {
-        if let Some(skips) = &self.skips
-            && let Some(entry) = skips
-                .partition_point(|entry| entry.postings.id < target)
-                .checked_sub(1)
-                .and_then(|index| skips.get(index))
-            && self.postings.resume(&entry.postings)
+        let Some(skips) = self.skips.as_deref() else {
+            return;
+        };
+        // Targets usually ascend, so search forward from the last result
+        // instead of across the whole array. A target behind the floor falls
+        // back to the start.
+        let floor = match self
+            .skip_floor
+            .checked_sub(1)
+            .and_then(|index| skips.get(index))
         {
+            Some(entry) if entry.postings.id >= target => 0,
+            _ => self.skip_floor,
+        };
+        let index = skips::gallop_partition_point(skips, floor, |entry| entry.postings.id < target);
+        self.skip_floor = index;
+        let Some(entry) = index
+            .checked_sub(1)
+            .and_then(|index| skips.get(index))
+            .copied()
+        else {
+            return;
+        };
+        if self.postings.resume(&entry.postings) {
             self.remaining_positions.seek(widen(entry.remaining_cursor));
         }
     }
