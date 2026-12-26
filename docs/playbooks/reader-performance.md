@@ -80,6 +80,10 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 - **Seek targets usually ascend, but not always.** Any search that resumes from
   the previous position must validate the hint and fall back (see
   `gallop_partition_point`).
+- **A schema-10 synthetic corpus must look like ingest.** Neighbour texts belong
+  on each line, and `view_count` / `like_count` / `comment_count` belong only on
+  the video head. Otherwise the writer stores every line whole, snippet decode
+  stays on the schema-9 path, and a derived-line optimisation will not show up.
 - **Parallel worktrees share `/tmp` and ports.** With several agents working
   at once, binaries and `PERF_TARGET_DIR` under `/tmp` were deleted mid-session
   (2026-10-04), so keep them in a private directory such as
@@ -89,6 +93,22 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
   it rather than debugging the change.
 
 ## Facts
+
+Measured 2026-12-26 on a 400,000-document synthetic schema-10 index (8,000
+videos, accelerated), release readers, 330 mixed requests. Hardware
+`cycles`/`instructions` were unavailable on this VM; `task-clock` and wall time
+were used. An A/A run of the baseline agreed within 0.4% on mixed wall totals.
+
+- Caching decompressed document blocks for later requests (32 MiB FIFO),
+  reusing a parsed video head within a request, and galloping positional skip
+  tables cut mixed wall time from 6102 ms to 5541 ms (0.908x) and relevance-only
+  wall time from 2192 ms to 1982 ms (0.904x). Mixed `task-clock` was 0.914x
+  (23214 ms to 21214 ms). All 330 captured responses and 870 adversarial
+  requests matched the baseline.
+- The decoded-block cache raises peak RSS after a mixed pass from 84 MB to
+  116 MB. Heaptrack allocations per mixed request went from 3440 to 3574;
+  allocated bytes per request went from 4.15 MB to 4.10 MB. Temporary
+  allocations over the 330-request pass fell from 184190 to 115461.
 
 Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
 index:

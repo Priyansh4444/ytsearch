@@ -38,9 +38,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Arc,
 };
 use zstd::bulk::{Compressor, Decompressor};
 
@@ -62,6 +63,10 @@ const TRAINING_BLOCKS: usize = 4_096;
 const MAX_DICTIONARY_BYTES: usize = 112 * 1024;
 /// Level 12 saves another 6% and takes three times as long.
 const COMPRESSION_LEVEL: i32 = 6;
+/// Uncompressed blocks kept for later requests. A hit still formats a page of
+/// lines, and those lines sit in a few dozen blocks; holding them avoids
+/// repeating the same zstd work on every search.
+const DECODED_BLOCK_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 /// Ingestion gives a video's counts only on its first line.
 const HEAD_ONLY_FIELDS: [&str; 3] = ["view_count", "like_count", "comment_count"];
@@ -88,7 +93,16 @@ pub(super) struct DocumentStore {
     /// Idle contexts, each with the dictionary loaded. A fresh one takes 0.4 ms,
     /// a tenth of a fast search, mostly in page faults.
     decompressors: std::sync::Mutex<Vec<Decompressor<'static>>>,
+    decoded: std::sync::Mutex<DecodedBlocks>,
     legacy: bool,
+}
+
+/// FIFO of decompressed blocks, bounded by uncompressed bytes.
+#[derive(Default)]
+struct DecodedBlocks {
+    blocks: HashMap<u32, Arc<[u8]>>,
+    order: VecDeque<u32>,
+    bytes: usize,
 }
 
 struct BlockRecord {
@@ -97,8 +111,12 @@ struct BlockRecord {
     uncompressed_length: u32,
 }
 
-/// One request's decoded blocks.
-pub(super) type BlockCache = HashMap<u32, Vec<u8>>;
+/// One request's decoded blocks and parsed video heads.
+#[derive(Default)]
+pub(super) struct BlockCache {
+    blocks: HashMap<u32, Arc<[u8]>>,
+    heads: HashMap<u32, Head>,
+}
 
 #[derive(Clone, Copy)]
 enum StoredLine<'a> {
@@ -127,6 +145,8 @@ struct Head {
     sequence: u64,
     /// The `id` without the sequence number it ends in.
     id_prefix: String,
+    /// Invariant fields, copied back after a hit takes `fields`.
+    template: Map<String, Value>,
     fields: Map<String, Value>,
 }
 
@@ -155,6 +175,7 @@ impl Head {
             document,
             sequence,
             id_prefix,
+            template: fields.clone(),
             fields,
         })
     }
@@ -162,23 +183,32 @@ impl Head {
     /// The line of `document`. Sets every field that varies, so nothing of a
     /// line read before from the same head remains.
     fn line(&mut self, document: u32, own: &OwnFields<'_>) -> Option<&Map<String, Value>> {
+        if self.fields.is_empty() {
+            self.fields = self.template.clone();
+        }
         let distance = u64::from(document.checked_sub(self.document)?);
         let sequence = self.sequence.checked_add(distance)?;
-        let mut set = |field: &str, value: Value| self.fields.insert(field.to_string(), value);
-        set("id", format!("{}{sequence}", self.id_prefix).into());
-        set("sequence", sequence.into());
-        set("text", own.text.into());
-        set("t_start_ms", own.start_ms.into());
-        set(
+        set_field(
+            &mut self.fields,
+            "id",
+            format!("{}{sequence}", self.id_prefix).into(),
+        );
+        set_field(&mut self.fields, "sequence", sequence.into());
+        set_field(&mut self.fields, "text", own.text.into());
+        set_field(&mut self.fields, "t_start_ms", own.start_ms.into());
+        set_field(
+            &mut self.fields,
             "t_end_ms",
             u64::from(own.start_ms)
                 .saturating_add(own.duration_ms.into())
                 .into(),
         );
-        set("prev_text", own.previous_text.into());
+        set_field(&mut self.fields, "prev_text", own.previous_text.into());
         match own.next_text {
-            Some(text) => _ = set("next_text", text.into()),
-            None => _ = self.fields.remove("next_text"),
+            Some(text) => set_field(&mut self.fields, "next_text", text.into()),
+            None => {
+                let _ = self.fields.remove("next_text");
+            }
         }
         Some(&self.fields)
     }
@@ -421,8 +451,63 @@ impl DocumentStore {
             file,
             dictionary,
             decompressors: std::sync::Mutex::default(),
+            decoded: std::sync::Mutex::default(),
             legacy,
         })
+    }
+
+    fn shared_block(&self, block: u32) -> Option<Arc<[u8]>> {
+        self.decoded
+            .lock()
+            .ok()
+            .and_then(|decoded| decoded.blocks.get(&block).map(Arc::clone))
+    }
+
+    fn store_shared_block(&self, block: u32, bytes: &Arc<[u8]>) {
+        let Ok(mut decoded) = self.decoded.lock() else {
+            return;
+        };
+        if matches!(
+            decoded.blocks.entry(block),
+            std::collections::hash_map::Entry::Occupied(_)
+        ) {
+            return;
+        }
+        let added = bytes.len();
+        if added > DECODED_BLOCK_BUDGET_BYTES {
+            return;
+        }
+        while decoded.bytes.saturating_add(added) > DECODED_BLOCK_BUDGET_BYTES {
+            let Some(oldest) = decoded.order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = decoded.blocks.remove(&oldest) {
+                decoded.bytes = decoded.bytes.saturating_sub(previous.len());
+            }
+        }
+        let inserted = match decoded.blocks.entry(block) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Arc::clone(bytes));
+                true
+            }
+        };
+        if inserted {
+            decoded.bytes = decoded.bytes.saturating_add(added);
+            decoded.order.push_back(block);
+        }
+    }
+
+    fn decode_block(&self, table: &DocumentTable, block: u32) -> Result<Arc<[u8]>> {
+        let record = table.block(block)?;
+        let compressed = usize::try_from(record.offset)
+            .ok()
+            .and_then(|start| self.file.bytes().get(start..))
+            .and_then(|bytes| bytes.get(..widen(record.compressed_length)))
+            .ok_or_else(|| Error::Corrupt("document block extends beyond file".to_string()))?;
+        Ok(Arc::from(
+            self.decode(compressed, record.uncompressed_length)?,
+        ))
     }
 
     fn decode(&self, compressed: &[u8], uncompressed_length: u32) -> Result<Vec<u8>> {
@@ -449,16 +534,21 @@ impl DocumentStore {
         block: u32,
         cache: &'c mut BlockCache,
     ) -> Result<&'c [u8]> {
-        if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(block) {
-            let record = table.block(block)?;
-            let compressed = usize::try_from(record.offset)
-                .ok()
-                .and_then(|start| self.file.bytes().get(start..))
-                .and_then(|bytes| bytes.get(..widen(record.compressed_length)))
-                .ok_or_else(|| Error::Corrupt("document block extends beyond file".to_string()))?;
-            entry.insert(self.decode(compressed, record.uncompressed_length)?);
+        if let std::collections::hash_map::Entry::Vacant(entry) = cache.blocks.entry(block) {
+            let decoded = if let Some(shared) = self.shared_block(block) {
+                shared
+            } else {
+                let decoded = self.decode_block(table, block)?;
+                self.store_shared_block(block, &decoded);
+                decoded
+            };
+            entry.insert(decoded);
         }
-        Ok(&cache[&block])
+        cache
+            .blocks
+            .get(&block)
+            .map(AsRef::as_ref)
+            .ok_or_else(|| Error::Corrupt("document block cache lost a decoded block".to_string()))
     }
 
     fn line<'c>(
@@ -517,7 +607,7 @@ impl RawSearchEngine {
         cache: &mut BlockCache,
     ) -> Result<Map<String, Value>> {
         let inner = &self.inner;
-        let (head, text, duration_ms) =
+        let (head_id, text, duration_ms) =
             match inner.documents.line(&inner.metadata, document, cache)? {
                 StoredLine::Whole(line) => return Ok(serde_json::from_slice(line)?),
                 StoredLine::Derived {
@@ -526,11 +616,19 @@ impl RawSearchEngine {
                     duration_ms,
                 } => (head, text.to_string(), duration_ms),
             };
-        let StoredLine::Whole(line) = inner.documents.line(&inner.metadata, head, cache)? else {
-            return Err(Error::Corrupt("document head is not whole".to_string()));
-        };
         let corrupt = || Error::Corrupt("document does not follow from its head".to_string());
-        let mut head = Head::new(head, serde_json::from_slice(line)?).ok_or_else(corrupt)?;
+        let missing_head = matches!(
+            cache.heads.entry(head_id),
+            std::collections::hash_map::Entry::Vacant(_)
+        );
+        if missing_head {
+            let StoredLine::Whole(line) = inner.documents.line(&inner.metadata, head_id, cache)?
+            else {
+                return Err(Error::Corrupt("document head is not whole".to_string()));
+            };
+            let parsed = Head::new(head_id, serde_json::from_slice(line)?).ok_or_else(corrupt)?;
+            cache.heads.insert(head_id, parsed);
+        }
         let record = inner.metadata.document(document)?;
         let previous_text = self
             .document_text(document.saturating_sub(1), cache)?
@@ -539,10 +637,11 @@ impl RawSearchEngine {
         let next_text = if widen(next) < inner.metadata.documents
             && inner.metadata.document(next)?.video == record.video
         {
-            Some(self.document_text(next, cache)?)
+            Some(self.document_text(next, cache)?.into_owned())
         } else {
             None
         };
+        let head = cache.heads.get_mut(&head_id).ok_or_else(corrupt)?;
         head.line(
             document,
             &OwnFields {
@@ -554,7 +653,15 @@ impl RawSearchEngine {
             },
         )
         .ok_or_else(corrupt)?;
-        Ok(head.fields)
+        Ok(std::mem::take(&mut head.fields))
+    }
+}
+
+fn set_field(fields: &mut Map<String, Value>, field: &str, value: Value) {
+    if let Some(slot) = fields.get_mut(field) {
+        *slot = value;
+    } else {
+        fields.insert(field.to_string(), value);
     }
 }
 

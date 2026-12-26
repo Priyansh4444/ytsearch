@@ -89,6 +89,22 @@ fn lines(engine: &RawSearchEngine) -> Vec<Value> {
 }
 
 #[test]
+fn a_second_request_rebuilds_the_same_lines_from_decoded_blocks() {
+    let (root, legacy) = legacy_generation(9);
+    let current = reencoded(&legacy, &root);
+    let first = lines(&current);
+    let second = lines(&current);
+    assert_eq!(first, second);
+    let mut fresh = BlockCache::default();
+    for (document, expected) in (0_u32..).zip(&first) {
+        let stored = current
+            .document_value(document, &mut fresh)
+            .expect("stored line");
+        assert_eq!(&Value::Object(stored), expected, "line {document}");
+    }
+}
+
+#[test]
 fn a_schema_nine_generation_reencodes_to_the_same_facts_and_answers() {
     let (root, legacy) = legacy_generation(9);
     let current = reencoded(&legacy, &root);

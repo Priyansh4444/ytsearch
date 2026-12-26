@@ -103,6 +103,41 @@ fn seeks_through_checkpoints_match_the_full_walk() {
 }
 
 #[test]
+fn checkpoint_seeks_match_the_full_walk_when_targets_move_backward() {
+    let (_root, engine) = skip_fixture();
+    let streams = text_streams(&engine, "the");
+    let entries: Arc<[skips::SkipEntry]> =
+        skips::build_skip_entries(streams, 3).expect("skips").into();
+    let targets = [
+        0, 4, 17, 3, 3, 40, 12, 80, 79, 199, 1, 50, 50, 120, 8, 200, 0,
+    ];
+    assert_eq!(
+        walk(
+            PositionedPostingCursor::new(streams, Some(Arc::clone(&entries))),
+            &targets
+        ),
+        walk(PositionedPostingCursor::new(streams, None), &targets),
+    );
+}
+
+#[test]
+fn gallop_partition_point_matches_binary_search_from_every_valid_start() {
+    let entries = [1_u32, 3, 3, 4, 9, 9, 9, 12, 20, 21, 40];
+    for target in 0..=42 {
+        let pred = |entry: &u32| *entry < target;
+        let expected = entries.partition_point(pred);
+        for start in 0..=expected {
+            assert_eq!(
+                skips::gallop_partition_point(&entries, start, pred),
+                expected,
+                "target {target} from start {start}"
+            );
+        }
+    }
+    assert_eq!(skips::gallop_partition_point::<u32>(&[], 0, |_| true), 0);
+}
+
+#[test]
 fn short_lists_walk_without_checkpoints() {
     let (_root, engine) = skip_fixture();
     let streams = text_streams(&engine, "end");

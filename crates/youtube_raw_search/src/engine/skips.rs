@@ -124,6 +124,31 @@ impl EngineInner {
     }
 }
 
+/// Partition point from `start`, doubling the probe distance. `start` must
+/// itself satisfy `pred`, or be zero; a later false probe ends the gallop.
+pub(super) fn gallop_partition_point<T>(
+    entries: &[T],
+    start: usize,
+    pred: impl Fn(&T) -> bool,
+) -> usize {
+    let mut low = start.min(entries.len());
+    let mut step = 1_usize;
+    while let Some(probe) = low.checked_add(step).and_then(|end| end.checked_sub(1)) {
+        let Some(entry) = entries.get(probe) else {
+            break;
+        };
+        if !pred(entry) {
+            break;
+        }
+        low = low.saturating_add(step);
+        step = step.saturating_mul(2);
+    }
+    let high = low.saturating_add(step).min(entries.len());
+    entries.get(low..high).map_or(entries.len(), |window| {
+        low.saturating_add(window.partition_point(pred))
+    })
+}
+
 /// Decodes a complete list with `PositionedPostingCursor`'s validation and
 /// records its state every `interval` postings.
 pub(super) fn build_skip_entries(

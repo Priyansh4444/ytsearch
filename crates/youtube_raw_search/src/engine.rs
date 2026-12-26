@@ -345,6 +345,7 @@ struct PositionedPostingCursor<'a> {
     postings: PostingCursor<'a>,
     remaining_positions: PositionCursor<'a>,
     skips: Option<Arc<[skips::SkipEntry]>>,
+    skip_floor: usize,
 }
 
 struct PhraseCursor<'a> {
