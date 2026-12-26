@@ -423,6 +423,86 @@ fn compare_accelerated_pages(accelerated: &RawSearchEngine) {
 }
 
 #[test]
+fn document_bounds_cover_every_broad_conjunction_score() {
+    let (_root, _plain, accelerated) = accelerated_pair();
+    let fields = query_fields(Some("text,title"), true).expect("fields");
+    // Prefix alternatives on the last token are summed, as the scorer sums them.
+    for query in ["and the", "this is the", "code th", "the end"] {
+        let terms = parse_query(query).expect("query").terms;
+        let (plans, _) = accelerated
+            .conjunction_plans(&terms, fields, true, 0)
+            .expect("plans");
+        assert!(plans.len() >= 2, "{query:?} must be a conjunction");
+        let bounds = accelerated
+            .conjunction_score_bounds(&plans)
+            .expect("document bounds");
+        let mut cursors = bounds.cursors();
+        let mut checked = 0_usize;
+        accelerated
+            .visit_plan_conjunction(&plans, |candidate, record| {
+                let (mask, score) = bounds
+                    .document_bound(candidate.document(), record.video, &mut cursors)
+                    .expect("bound");
+                assert_eq!(
+                    mask,
+                    candidate.exact_mask(),
+                    "{query:?} document {}",
+                    candidate.document()
+                );
+                assert!(
+                    score + 1e-4 >= f64::from(candidate.score),
+                    "{query:?} document {} scored {} above bound {score}",
+                    candidate.document(),
+                    candidate.score
+                );
+                checked += 1;
+                Ok(())
+            })
+            .expect("conjunction");
+        assert!(
+            checked > 0,
+            "{query:?} fixture conjunction must match documents"
+        );
+    }
+}
+
+#[test]
+fn multi_term_relevance_scores_only_competitive_documents() {
+    broad_fast::TEST_WINDOWS.set(Some((4, 2)));
+    let (_root, _plain, accelerated) = accelerated_pair();
+    let fields = query_fields(Some("text,title"), true).expect("fields");
+    let terms = parse_query("and the").expect("query").terms;
+    let (mut plans, highlights) = accelerated
+        .conjunction_plans(&terms, fields, true, 0)
+        .expect("plans");
+    plans.sort_unstable_by_key(|plan| plan.estimated_documents);
+    let analysis = accelerated
+        .analyze_broad_plans(&plans, broad_fast::GroupOrder::Relevance)
+        .expect("analysis")
+        .expect("accelerated analysis");
+    let dominant = plans.iter().fold(0, |mask, plan| mask | plan.exact_mask());
+    accelerated
+        .accelerated_broad_page(
+            &grouped_query("and the"),
+            &plans,
+            &analysis,
+            broad_fast::GroupOrder::Relevance,
+            &highlights,
+            3,
+            dominant,
+            &mut BlockCache::default(),
+        )
+        .expect("broad page")
+        .expect("page");
+    let (scored, matched) = broad_fast::LAST_RELEVANCE_DOCUMENTS.get();
+    assert!(matched > 0, "relevance ranking saw no matches");
+    assert!(
+        scored < matched,
+        "document bounds scored every match ({scored} of {matched})"
+    );
+}
+
+#[test]
 fn engagement_sort_keeps_the_scan() {
     assert!(broad_fast::accelerated_group_order(Some("engagement_score:desc")).is_none());
 }
@@ -491,8 +571,9 @@ fn measure_accelerated_broad_relevance() {
             .unwrap();
         let page_ms = started.elapsed().as_secs_f64() * 1e3;
         let (scored, candidates) = broad_fast::LAST_RELEVANCE_WINDOWS.get();
+        let (scored_documents, matched_documents) = broad_fast::LAST_RELEVANCE_DOCUMENTS.get();
         println!(
-            "{{\"query\":{query:?},\"alternatives\":{alternatives:?},\"documents\":{},\"analysis_ms\":{analysis_ms:.1},\"page_ms\":{page_ms:.1},\"scored_windows\":{scored},\"candidate_windows\":{candidates}}}",
+            "{{\"query\":{query:?},\"alternatives\":{alternatives:?},\"documents\":{},\"analysis_ms\":{analysis_ms:.1},\"page_ms\":{page_ms:.1},\"scored_windows\":{scored},\"candidate_windows\":{candidates},\"scored_documents\":{scored_documents},\"matched_documents\":{matched_documents}}}",
             analysis.totals.documents
         );
     }

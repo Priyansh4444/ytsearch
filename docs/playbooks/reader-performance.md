@@ -90,6 +90,23 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Facts
 
+Measured 2026-12-26 on a 400,000-document schema-10 index built for this
+machine, because the production index was not present. Broad multi-term
+relevance still scored almost every 512-document window: `and the` scored
+754 of 782 windows, and `this is the` scored all 782. Each window bound is
+the sum of each plan's own maximum, and those maxima usually fall on
+different documents, so the bound rarely drops below the page threshold.
+After the 64 seed windows set that threshold, scoring only the documents
+whose block-maximum conjunction bound can still reach it cut `and the` from
+78 ms to 59 ms and `in the` from 81 ms to 53 ms. The committed 110 relevance
+requests went from 3862 ms to 3600 ms (ratio 0.932); the mixed 330-request
+set went from 8768 ms to 8549 ms (ratio 0.975). An A/A run of the same
+binary was 1.005. Peak reader RSS stayed about 67 MB. Hardware counters
+were unavailable, and wall-time tails on this VM moved by more than 30%
+even for identical binaries, so judge the change by the summed and
+per-query medians. Single-term queries, field sorts, and queries under
+50,000 matched documents do not use the document bounds.
+
 Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
 index:
 
