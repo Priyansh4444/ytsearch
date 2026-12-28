@@ -10,6 +10,7 @@
 # RAW_DIFF_STARTUP_TIMEOUT_SECONDS and RAW_DIFF_REQUEST_TIMEOUT_SECONDS bound waits.
 # Binaries default to target/release; override with RAW_SEARCH_BIN and API_BIN.
 # The readers use a local-only key and bind to loopback.
+# Requires flock and the user's private runtime directory; one run per user.
 set -euo pipefail
 
 input=${1:?usage: raw-schema-differential.sh <--fixture|replay.tsv> <index-a> <index-b> <out-dir>}
@@ -28,6 +29,32 @@ for timeout in "$startup_timeout" "$request_timeout"; do
     exit 1
   fi
 done
+# Fixed user-systemd units and ports are shared even across output directories.
+# Keep the lock file in the user's private runtime directory; never unlink it
+# (a second process could otherwise lock a different inode). The shell holds
+# the open descriptor through the EXIT trap's final service cleanup.
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$EUID}
+if [[ ! -d "$runtime_dir" || ! -O "$runtime_dir" || -L "$runtime_dir" ||
+      "$(stat -c %a -- "$runtime_dir")" != 700 ]]; then
+  echo "Schema differential requires a private user runtime directory (mode 0700)" >&2
+  exit 1
+fi
+if ! command -v flock >/dev/null; then
+  echo "Schema differential requires flock" >&2
+  exit 1
+fi
+exec {lock_fd}>>"$runtime_dir/ytsearch-raw-schema-differential.lock"
+if flock -n -E 75 "$lock_fd"; then
+  :
+else
+  lock_status=$?
+  if [[ "$lock_status" -eq 75 ]]; then
+    echo "A schema differential run is already active for this user" >&2
+  else
+    echo "Could not lock schema differential runner" >&2
+  fi
+  exit "$lock_status"
+fi
 mkdir -p "$out"
 
 # Generate and validate cases before touching any systemd units. The unit

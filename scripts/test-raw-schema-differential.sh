@@ -4,12 +4,26 @@ script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/bin"
+mkdir -m 700 "$tmp/runtime"
+export XDG_RUNTIME_DIR="$tmp/runtime"
+export DIFF_TEST_STARTED="$tmp/started"
+export DIFF_TEST_RELEASE="$tmp/release"
+export DIFF_TEST_CLEANUP_STARTED="$tmp/cleanup-started"
+export DIFF_TEST_CLEANUP_RELEASE="$tmp/cleanup-release"
 export DIFF_TEST_CALLS="$tmp/calls"
 export DIFF_TEST_ARGS="$tmp/args"
 export PATH="$tmp/bin:$PATH"
 cat >"$tmp/bin/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$DIFF_TEST_CALLS"
+if [[ "${DIFF_TEST_MODE:-valid}" == hold && "$*" == "--user stop "* && -e "$DIFF_TEST_RELEASE" ]]; then
+  touch "$DIFF_TEST_CLEANUP_STARTED"
+  for ((i=0; i<200; i++)); do
+    [[ -e "$DIFF_TEST_CLEANUP_RELEASE" ]] && break
+    sleep 0.05
+  done
+  [[ -e "$DIFF_TEST_CLEANUP_RELEASE" ]]
+fi
 MOCK
 cp "$tmp/bin/systemctl" "$tmp/bin/systemd-run"
 cat >"$tmp/bin/curl" <<'MOCK'
@@ -18,6 +32,16 @@ if [[ "$*" == */api/search ]]; then
   printf '%s\n' "$*" >>"$DIFF_TEST_ARGS"
   valid='{"videos":[],"total_videos":0,"total_moments":0}'
   case "${DIFF_TEST_MODE:-valid}" in
+    hold)
+      if [[ ! -e "$DIFF_TEST_STARTED" ]]; then
+        touch "$DIFF_TEST_STARTED"
+        for ((i=0; i<200; i++)); do
+          [[ -e "$DIFF_TEST_RELEASE" ]] && break
+          sleep 0.05
+        done
+        [[ -e "$DIFF_TEST_RELEASE" ]] || exit 28
+      fi
+      printf '%s\n200' "$valid" ;;
     valid) printf '%s\n200' "$valid" ;;
     timing)
       if [[ "$*" == *18210/api/search ]]; then
@@ -45,6 +69,13 @@ MOCK
 chmod +x "$tmp/bin/"*
 
 diff_script="$script_dir/raw-schema-differential.sh"
+# Refuse a runtime directory that is not private before touching units.
+mkdir -m 755 "$tmp/not-private"
+if XDG_RUNTIME_DIR="$tmp/not-private" bash "$diff_script" --fixture index-a index-b "$tmp/insecure-out"; then
+  echo 'Expected non-private runtime directory to fail' >&2
+  exit 1
+fi
+[[ ! -e "$DIFF_TEST_CALLS" && ! -e "$tmp/insecure-out" ]]
 printf ' \n\n' >"$tmp/empty"
 printf 'query\t\tbroken\n' >"$tmp/invalid"
 for input in "$tmp/empty" "$tmp/invalid"; do
@@ -101,3 +132,65 @@ if DIFF_TEST_MODE=health-fail RAW_DIFF_STARTUP_TIMEOUT_SECONDS=1 \
   exit 1
 fi
 [[ ! -e "$tmp/health-fail/summary" ]]
+
+# Different output directories still use the same fixed units and ports.
+# Pause one invocation after startup; a second must fail before it touches
+# output files or sends any commands to systemd. The first remains healthy.
+DIFF_TEST_MODE=hold bash "$diff_script" "$tmp/one-case" index-a index-b "$tmp/parallel-first" &
+first_pid=$!
+for ((i=0; i<200; i++)); do
+  [[ -e "$DIFF_TEST_STARTED" ]] && break
+  sleep 0.05
+done
+[[ -e "$DIFF_TEST_STARTED" ]]
+cp "$DIFF_TEST_CALLS" "$tmp/calls-before"
+if bash "$diff_script" "$tmp/one-case" index-a index-b "$tmp/parallel-second" \
+    >"$tmp/parallel-second.log" 2>&1; then
+  echo 'Expected parallel invocation to fail' >&2
+  exit 1
+fi
+grep -F 'A schema differential run is already active' "$tmp/parallel-second.log"
+cmp "$tmp/calls-before" "$DIFF_TEST_CALLS"
+[[ ! -e "$tmp/parallel-second" ]]
+touch "$DIFF_TEST_RELEASE"
+# The lock must remain held while the EXIT trap stops the fixed units.
+for ((i=0; i<200; i++)); do
+  [[ -e "$DIFF_TEST_CLEANUP_STARTED" ]] && break
+  sleep 0.05
+done
+[[ -e "$DIFF_TEST_CLEANUP_STARTED" ]]
+cp "$DIFF_TEST_CALLS" "$tmp/calls-before"
+if bash "$diff_script" "$tmp/one-case" index-a index-b "$tmp/parallel-cleanup" \
+    >"$tmp/parallel-cleanup.log" 2>&1; then
+  echo 'Expected invocation during cleanup to fail' >&2
+  exit 1
+fi
+grep -F 'A schema differential run is already active' "$tmp/parallel-cleanup.log"
+cmp "$tmp/calls-before" "$DIFF_TEST_CALLS"
+[[ ! -e "$tmp/parallel-cleanup" ]]
+touch "$DIFF_TEST_CLEANUP_RELEASE"
+wait "$first_pid"
+grep -Fx 'cases=6 identical=6 different=0 non200=0 invalid=0 transport=0' "$tmp/parallel-first/summary"
+
+# A successful invocation releases its lock; prior negative cases also
+# implicitly verify release after errors (including failed health checks).
+bash "$diff_script" "$tmp/one-case" index-a index-b "$tmp/parallel-after"
+grep -Fx 'cases=6 identical=6 different=0 non200=0 invalid=0 transport=0' "$tmp/parallel-after/summary"
+
+# SIGTERM during a request must still run cleanup and release the lock.
+rm "$DIFF_TEST_STARTED" "$DIFF_TEST_RELEASE"
+DIFF_TEST_MODE=hold bash "$diff_script" "$tmp/one-case" index-a index-b "$tmp/interrupted" &
+first_pid=$!
+for ((i=0; i<200; i++)); do
+  [[ -e "$DIFF_TEST_STARTED" ]] && break
+  sleep 0.05
+done
+[[ -e "$DIFF_TEST_STARTED" ]]
+kill -TERM "$first_pid"
+touch "$DIFF_TEST_RELEASE"
+status=0
+wait "$first_pid" || status=$?
+[[ "$status" -eq 130 ]]
+[[ ! -e "$tmp/interrupted/summary" ]]
+bash "$diff_script" "$tmp/one-case" index-a index-b "$tmp/after-interrupt"
+grep -Fx 'cases=6 identical=6 different=0 non200=0 invalid=0 transport=0' "$tmp/after-interrupt/summary"
