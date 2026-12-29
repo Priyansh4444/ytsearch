@@ -45,6 +45,7 @@ scripts/test-index-conference-playlists.sh
 scripts/test-index-all-raw.sh
 scripts/test-idle-gap-fill.sh
 scripts/test-benchmark-search-tools.sh
+scripts/test-reader-drive.sh
 scripts/test-raw-schema-differential.sh
 scripts/test-raw-generation-rollback.sh
 scripts/test-refresh-query-log.sh
