@@ -15,7 +15,9 @@ esac
 cat >"$tmp/mock.mjs" <<'MOCK'
 const counts = new Map();
 globalThis.fetch = async (url) => {
-  const { port } = new URL(url);
+  const { port, searchParams } = new URL(url);
+  const grouped = searchParams.get("group_by") === "video_id";
+  const hits = grouped ? "grouped_hits" : "hits";
   if (process.env.READER_MOCK_MODE === "no-fetch") {
     throw new Error("invalid workload reached fetch");
   }
@@ -23,14 +25,35 @@ globalThis.fetch = async (url) => {
   counts.set(port, count);
   // Warmup is call 1; the first timed pair differs, the last agrees.
   const differs = process.env.READER_MOCK_MODE === "early-diff" && port === "18122" && count === 2;
-  return new Response(JSON.stringify({
-    found: differs ? 1 : 0,
-    search_time_ms: count * Number(port),
-  }));
+  const result = { found: differs ? 1 : 0, [hits]: [], search_time_ms: count * Number(port) };
+  switch (process.env.READER_MOCK_MODE) {
+    case "error-body": return new Response(JSON.stringify({ message: "synthetic failure" }));
+    case "late-error":
+      if (count === 2) return new Response(JSON.stringify({ message: "synthetic failure" }));
+      break;
+    case "negative": result.found = -1; break;
+    case "fractional": result.found = 1.5; break;
+    case "string-count": result.found = "0"; break;
+    case "missing-hits": delete result[hits]; break;
+    case "wrong-hits":
+      delete result[hits];
+      result[grouped ? "hits" : "grouped_hits"] = [];
+      break;
+    case "null-hits": result[hits] = null; break;
+    case "past-end": result.found = 12; break;
+    case "nonempty":
+      result.found = 1;
+      result[hits] = grouped
+        ? [{ group_key: ["video"], found: 1, hits: [{ document: { id: "1" } }] }]
+        : [{ document: { id: "1" } }];
+      break;
+  }
+  return new Response(JSON.stringify(result));
 };
 MOCK
 driver="$script_dir/perf/reader-drive.ts"
 printf '/synthetic-search\n' >"$tmp/requests"
+printf '/synthetic-search?group_by=video_id\n' >"$tmp/grouped"
 printf ' \n\n' >"$tmp/empty"
 run_driver() {
   "$runtime" "$preload" "$tmp/mock.mjs" "$driver" "$@"
@@ -62,3 +85,25 @@ expect_invalid 'request workload is empty' "$tmp/empty" 2 18120 18122
 expect_invalid 'ports must be distinct' "$tmp/requests" 2 18120 18120
 expect_invalid 'ports must be distinct' "$tmp/requests" 2 0 18122
 expect_invalid 'ports must be distinct' "$tmp/requests" 2 18120 65536
+
+# A valid zero-hit response, nonempty response, or page past its last hit
+# is acceptable in either search mode. The count need not match page size.
+for workload in "$tmp/requests" "$tmp/grouped"; do
+  for mode in timing past-end nonempty; do
+    READER_MOCK_MODE="$mode" run_driver "$workload" 2 18120 18122 >"$tmp/valid"
+    grep -Fx 'parity: requests=1 mismatches=0' "$tmp/valid"
+  done
+  for mode in error-body late-error negative fractional string-count missing-hits wrong-hits null-hits; do
+    status=0
+    READER_MOCK_MODE="$mode" run_driver "$workload" 2 18120 18122 >"$tmp/bad-response" 2>&1 || status=$?
+    [[ "$status" -ne 0 ]]
+    grep -Fq 'invalid search response' "$tmp/bad-response"
+    ! grep -q '^parity:' "$tmp/bad-response"
+  done
+done
+# Single-reader mode should not report timings for an error response either.
+status=0
+READER_MOCK_MODE=error-body run_driver "$tmp/requests" 2 18120 >"$tmp/bad-single" 2>&1 || status=$?
+[[ "$status" -ne 0 ]]
+grep -Fq 'invalid search response' "$tmp/bad-single"
+! grep -q '^requests=' "$tmp/bad-single"

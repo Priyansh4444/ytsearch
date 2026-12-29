@@ -52,16 +52,29 @@ function canonical(value: unknown): unknown {
 }
 
 async function get(port: string, path: string): Promise<{ ms: number; hash: string }> {
+  const url = new URL(`http://[::1]:${port}${path}`);
   const started = performance.now();
-  const response = await fetch(`http://[::1]:${port}${path}`, {
+  const response = await fetch(url, {
     headers: { "x-raw-search-key": "perf-local" },
   });
   const body = await response.text();
   const ms = performance.now() - started;
   if (!response.ok) throw new Error(`${response.status} from :${port} for ${path}: ${body}`);
-  const hash = createHash("sha256")
-    .update(JSON.stringify(canonical(JSON.parse(body))))
-    .digest("hex");
+  const result: unknown = JSON.parse(body);
+  const fields =
+    result !== null && typeof result === "object" ? (result as Record<string, unknown>) : {};
+  // Raw Search groups only by video_id. Empty pages (including those beyond
+  // the last result) are valid; identical error envelopes are not parity.
+  const hits = url.searchParams.get("group_by") === "video_id" ? "grouped_hits" : "hits";
+  if (
+    typeof fields.found !== "number" ||
+    !Number.isSafeInteger(fields.found) ||
+    fields.found < 0 ||
+    !Array.isArray(fields[hits])
+  ) {
+    throw new Error(`invalid search response from :${port} for ${path}: found or ${hits}`);
+  }
+  const hash = createHash("sha256").update(JSON.stringify(canonical(result))).digest("hex");
   return { ms, hash };
 }
 
