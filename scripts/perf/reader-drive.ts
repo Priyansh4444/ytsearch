@@ -51,6 +51,14 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
+function validSearchResponse(value: unknown, hits: string): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const fields = value as Record<string, unknown>;
+  const found = fields.found;
+  if (typeof found !== "number" || !Number.isSafeInteger(found) || found < 0) return false;
+  return Array.isArray(fields[hits]);
+}
+
 async function get(port: string, path: string): Promise<{ ms: number; hash: string }> {
   const url = new URL(`http://[::1]:${port}${path}`);
   const started = performance.now();
@@ -61,20 +69,14 @@ async function get(port: string, path: string): Promise<{ ms: number; hash: stri
   const ms = performance.now() - started;
   if (!response.ok) throw new Error(`${response.status} from :${port} for ${path}: ${body}`);
   const result: unknown = JSON.parse(body);
-  const fields =
-    result !== null && typeof result === "object" ? (result as Record<string, unknown>) : {};
   // Raw Search groups only by video_id. Empty pages (including those beyond
   // the last result) are valid; identical error envelopes are not parity.
   const hits = url.searchParams.get("group_by") === "video_id" ? "grouped_hits" : "hits";
-  if (
-    typeof fields.found !== "number" ||
-    !Number.isSafeInteger(fields.found) ||
-    fields.found < 0 ||
-    !Array.isArray(fields[hits])
-  ) {
+  if (!validSearchResponse(result, hits)) {
     throw new Error(`invalid search response from :${port} for ${path}: found or ${hits}`);
   }
-  const hash = createHash("sha256").update(JSON.stringify(canonical(result))).digest("hex");
+  const normalized = JSON.stringify(canonical(result));
+  const hash = createHash("sha256").update(normalized).digest("hex");
   return { ms, hash };
 }
 
