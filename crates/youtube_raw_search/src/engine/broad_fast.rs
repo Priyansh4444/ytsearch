@@ -235,13 +235,15 @@ impl GroupRank {
     /// Order-preserving for the non-negative scores ranks carry; zero is
     /// reserved for "no rank".
     fn encode(self) -> u64 {
-        (u64::from(self.exact_tokens) << 40)
+        let packed = (u64::from(self.exact_tokens) << 40)
             | (u64::from(self.exact_mask) << 32)
-            | u64::from(self.score.max(f32::MIN_POSITIVE).to_bits())
+            | u64::from(self.score.to_bits());
+        // Reserve zero without raising a real zero score above its bound.
+        packed.saturating_add(1)
     }
 
     fn decode(value: u64) -> Option<Self> {
-        (value != 0).then(|| Self {
+        value.checked_sub(1).map(|value| Self {
             exact_tokens: (value >> 40) as u8,
             exact_mask: (value >> 32) as u8,
             score: f32::from_bits(value as u32),
@@ -254,6 +256,15 @@ impl GroupRank {
         (self.exact_tokens, self.exact_mask)
             .cmp(&(other.exact_tokens, other.exact_mask))
             .then_with(|| self.score.total_cmp(&other.score))
+    }
+}
+
+/// A title match contributes its exact mask even when its f32 score rounds
+/// to zero. Membership and contribution magnitude are separate facts.
+fn add_title_bounds(masks: &mut [u8], maxima: &mut [f32], exact_mask: u8, score: f32) {
+    for (mask, maximum) in masks.iter_mut().zip(maxima) {
+        *mask |= exact_mask;
+        *maximum = maximum.max(score);
     }
 }
 
@@ -463,18 +474,18 @@ impl RawSearchEngine {
                     else {
                         continue;
                     };
-                    for maximum in &mut window_maxima
-                        [(first / window_documents) as usize..=(last / window_documents) as usize]
-                    {
-                        *maximum = maximum.max(score);
-                    }
+                    let first_window = (first / window_documents) as usize;
+                    let last_window = (last / window_documents) as usize;
+                    add_title_bounds(
+                        &mut window_masks[first_window..=last_window],
+                        &mut window_maxima[first_window..=last_window],
+                        exact_mask,
+                        score,
+                    );
                 }
                 for (window, maximum) in window_maxima.iter().enumerate() {
-                    if *maximum > 0.0 {
-                        if alternative_bounds {
-                            window_bounds[window] += f64::from(*maximum);
-                        }
-                        window_masks[window] |= exact_mask;
+                    if alternative_bounds && *maximum > 0.0 {
+                        window_bounds[window] += f64::from(*maximum);
                     }
                 }
             }
@@ -800,4 +811,52 @@ fn required_rank(best: &[Option<GroupRank>], required: usize) -> Option<GroupRan
     }
     let (_, rank, _) = ranks.select_nth_unstable_by(required - 1, |left, right| right.cmp(*left));
     Some(*rank)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_score_title_still_sets_exact_window_mask() {
+        let score = super::super::query_support::inverse_document_frequency(9_870_000, 9_870_000);
+        assert_eq!(score.to_bits(), 0.0_f32.to_bits());
+        let mut masks = [0_u8, 0b0010];
+        let mut maxima = [0.0_f32, 2.0];
+        add_title_bounds(&mut masks, &mut maxima, 0b0100, score);
+        assert_eq!(masks, [0b0100, 0b0110]);
+        assert_eq!(maxima[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(maxima[1].to_bits(), 2.0_f32.to_bits());
+    }
+
+    #[test]
+    fn shared_rank_preserves_zero_and_positive_scores() {
+        assert!(GroupRank::decode(0).is_none());
+        let scores = [0.0_f32, f32::from_bits(1), f32::MIN_POSITIVE, 1.0];
+        for (exact_tokens, exact_mask) in [(0, 0), (1, 1), (2, 3)] {
+            let ranks = scores.map(|score| GroupRank {
+                exact_tokens,
+                exact_mask,
+                score,
+            });
+            for rank in ranks {
+                let decoded = GroupRank::decode(rank.encode()).expect("rank");
+                assert_eq!(decoded.exact_tokens, rank.exact_tokens);
+                assert_eq!(decoded.exact_mask, rank.exact_mask);
+                assert_eq!(decoded.score.to_bits(), rank.score.to_bits());
+            }
+            assert!(ranks.windows(2).all(|pair| pair[0].encode() < pair[1].encode()));
+        }
+        let lower = GroupRank {
+            exact_tokens: 0,
+            exact_mask: 0,
+            score: f32::MAX,
+        };
+        let higher = GroupRank {
+            exact_tokens: 1,
+            exact_mask: 1,
+            score: 0.0,
+        };
+        assert!(lower.encode() < higher.encode());
+    }
 }
