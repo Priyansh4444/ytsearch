@@ -142,6 +142,20 @@ if "$SCRIPT_DIR/summarize-publication-load.sh" "$tmp/duplicate-worker.jsonl" 100
   printf 'duplicate worker intervals must fail the gate\n' >&2
   exit 1
 fi
-jq -e '.overlapping_workers == 1' "$tmp/duplicate-worker-summary.json" >/dev/null
+jq -e '.overlapping_workers == 1 and .peak_in_flight_requests == 1 and
+  .required_concurrency_covered_ms == 0' "$tmp/duplicate-worker-summary.json" >/dev/null
+
+# Overlap in a worker's wall-clock evidence is reported but counted only once.
+# The actual concurrent interval of both distinct workers is still valid.
+cat > "$tmp/overlap-concurrent.jsonl" <<'JSONL'
+{"worker":1,"started_ms":100,"ended_ms":160,"ok":true}
+{"worker":1,"started_ms":140,"ended_ms":200,"ok":true}
+{"worker":2,"started_ms":110,"ended_ms":190,"ok":true}
+JSONL
+"$SCRIPT_DIR/summarize-publication-load.sh" "$tmp/overlap-concurrent.jsonl" 100 200 2 \
+  > "$tmp/overlap-concurrent-summary.json"
+jq -e '.overlapping_workers == 1 and .peak_in_flight_requests == 2 and
+  .minimum_worker_covered_ms == 80 and .required_concurrency_covered_ms == 80' \
+  "$tmp/overlap-concurrent-summary.json" >/dev/null
 
 printf 'publication_load_summary=ok\n'

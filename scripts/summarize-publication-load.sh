@@ -54,6 +54,16 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
         else . end |
         .end = ([.end, $row.ended_ms] | max)) |
     .overlap;
+  # Wall-clock samples can overlap within a worker. Union the per-worker
+  # intervals before the sweep, so it can contribute at most one active
+  # request at any point even with repeated timestamps or duplicate rows.
+  def merge_intervals:
+    sort_by(.started_ms, .ended_ms) |
+    reduce .[] as $row
+      ([];
+        if length == 0 or $row.started_ms >= .[-1].ended_ms then . + [$row]
+        elif $row.ended_ms > .[-1].ended_ms then .[-1].ended_ms = $row.ended_ms
+        else . end);
   def interval_coverage:
     sort_by(.started_ms, .ended_ms) |
     reduce .[] as $interval
@@ -81,7 +91,9 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
     .started_ms = ([.started_ms, $publication_started] | max) |
     .ended_ms = ([.ended_ms, $publication_ended] | min)
   ]) as $publication_rows |
-  ($publication_rows | map(
+  ($publication_rows | group_by(.worker) | map(merge_intervals) | add // [])
+    as $worker_intervals |
+  ($worker_intervals | map(
     {time:.started_ms,delta:1},
     {time:.ended_ms,delta:-1}
   ) | sort_by(.time, .delta)) as $events |
@@ -119,7 +131,6 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
 if ! jq -e --argjson required_concurrency "$required_concurrency" '
   .samples >= $required_concurrency and
   .invalid_rows == 0 and
-  .overlapping_workers == 0 and
   .errors == 0 and
   .workers == $required_concurrency and
   .workers_observed_across_publication == $required_concurrency and
