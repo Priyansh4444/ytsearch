@@ -96,4 +96,52 @@ if "$SCRIPT_DIR/summarize-publication-load.sh" "$tmp/error.jsonl" 110 190 1 \
   exit 1
 fi
 
+# A failed request lasting less than one clock tick must not disappear.
+cat > "$tmp/zero-duration.jsonl" <<'JSONL'
+{"worker":1,"started_ms":100,"ended_ms":200,"ok":true}
+{"worker":1,"started_ms":100,"ended_ms":100,"ok":false}
+JSONL
+if "$SCRIPT_DIR/summarize-publication-load.sh" "$tmp/zero-duration.jsonl" 100 200 1 \
+  > "$tmp/zero-duration-summary.json" 2>/dev/null; then
+  printf 'zero-duration failed sample must fail the gate\n' >&2
+  exit 1
+fi
+jq -e '.samples == 2 and .errors == 1 and .invalid_rows == 0' \
+  "$tmp/zero-duration-summary.json" >/dev/null
+jq -c '.ok = true' "$tmp/zero-duration.jsonl" > "$tmp/zero-ok.jsonl"
+"$SCRIPT_DIR/summarize-publication-load.sh" "$tmp/zero-ok.jsonl" 100 200 1 \
+  > "$tmp/zero-ok-summary.json"
+jq -e '.samples == 2 and .errors == 0 and .requests_overlapping_publication == 1 and
+  .peak_in_flight_requests == 1 and .required_concurrency_covered_ms == 100' \
+  "$tmp/zero-ok-summary.json" >/dev/null
+
+# A malformed sample cannot be silently discarded alongside valid evidence.
+cat > "$tmp/malformed.jsonl" <<'JSONL'
+{"worker":1,"started_ms":100,"ended_ms":200,"ok":true}
+{"worker":1,"started_ms":100,"ok":false}
+{"worker":1,"started_ms":200,"ended_ms":199,"ok":true}
+{"worker":1.5,"started_ms":100,"ended_ms":200,"ok":true}
+null
+JSONL
+if "$SCRIPT_DIR/summarize-publication-load.sh" "$tmp/malformed.jsonl" 100 200 1 \
+  > "$tmp/malformed-summary.json" 2>/dev/null; then
+  printf 'invalid evidence must fail the gate\n' >&2
+  exit 1
+fi
+jq -e '.invalid_rows == 4 and .samples == 1' "$tmp/malformed-summary.json" >/dev/null
+
+# Two overlapping requests from the same serial worker must not impersonate
+# two concurrent workers while the other worker runs later.
+cat > "$tmp/duplicate-worker.jsonl" <<'JSONL'
+{"worker":1,"started_ms":100,"ended_ms":150,"ok":true}
+{"worker":1,"started_ms":100,"ended_ms":150,"ok":true}
+{"worker":2,"started_ms":150,"ended_ms":200,"ok":true}
+JSONL
+if "$SCRIPT_DIR/summarize-publication-load.sh" "$tmp/duplicate-worker.jsonl" 100 200 2 \
+  > "$tmp/duplicate-worker-summary.json" 2>/dev/null; then
+  printf 'duplicate worker intervals must fail the gate\n' >&2
+  exit 1
+fi
+jq -e '.overlapping_workers == 1' "$tmp/duplicate-worker-summary.json" >/dev/null
+
 printf 'publication_load_summary=ok\n'
