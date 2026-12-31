@@ -845,7 +845,11 @@ mod tests {
                 assert_eq!(decoded.exact_mask, rank.exact_mask);
                 assert_eq!(decoded.score.to_bits(), rank.score.to_bits());
             }
-            assert!(ranks.windows(2).all(|pair| pair[0].encode() < pair[1].encode()));
+            assert!(
+                ranks
+                    .windows(2)
+                    .all(|pair| pair[0].encode() < pair[1].encode())
+            );
         }
         let lower = GroupRank {
             exact_tokens: 0,
