@@ -474,14 +474,23 @@ impl RawSearchEngine {
                     else {
                         continue;
                     };
-                    let first_window = (first / window_documents) as usize;
-                    let last_window = (last / window_documents) as usize;
-                    add_title_bounds(
-                        &mut window_masks[first_window..=last_window],
-                        &mut window_maxima[first_window..=last_window],
-                        exact_mask,
-                        score,
-                    );
+                    let invalid_window =
+                        || Error::Corrupt("title match outside the bound windows".to_string());
+                    let window_index = |document: u32| {
+                        document
+                            .checked_div(window_documents)
+                            .and_then(|window| usize::try_from(window).ok())
+                            .ok_or_else(invalid_window)
+                    };
+                    let first_window = window_index(first)?;
+                    let last_window = window_index(last)?;
+                    let masks = window_masks
+                        .get_mut(first_window..=last_window)
+                        .ok_or_else(invalid_window)?;
+                    let maxima = window_maxima
+                        .get_mut(first_window..=last_window)
+                        .ok_or_else(invalid_window)?;
+                    add_title_bounds(masks, maxima, exact_mask, score);
                 }
                 for (window, maximum) in window_maxima.iter().enumerate() {
                     if alternative_bounds && *maximum > 0.0 {
