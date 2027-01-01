@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::{fs, process::Command, sync::Mutex, time::timeout};
 use youtube_ingest::{IngestError, TimestampMs, TranscriptSegment};
-use youtube_ytdlp::YtDlpTranscriptSource;
+use youtube_ytdlp::{MIN_AUDIO_BYTES, YtDlpTranscriptSource};
 
 const MAX_AUDIO_BYTES: u64 = 1_500_000_000;
 const MAX_DURATION_MS: u32 = 12 * 60 * 60 * 1000;
@@ -252,12 +252,12 @@ impl AudioTranscriptSource {
             .await
             .map_err(|error| failed(video_id, error))?;
         let audio = directory.join("audio.wav");
-        if fs::metadata(&audio).await.is_err() {
+        if !holds_a_recording(&audio).await {
             let available_bytes = MAX_AUDIO_BYTES.saturating_sub(
                 audio_cache_bytes(&self.config.cache_dir)
                     .map_err(|error| failed(video_id, error))?,
             );
-            if available_bytes <= 44 {
+            if available_bytes < MIN_AUDIO_BYTES {
                 return Err(failed(
                     video_id,
                     "transcription audio cache is full; resume existing videos before downloading more",
@@ -275,7 +275,7 @@ impl AudioTranscriptSource {
         let metadata = fs::metadata(&audio)
             .await
             .map_err(|error| failed(video_id, error))?;
-        if metadata.len() > MAX_AUDIO_BYTES || metadata.len() <= 44 {
+        if metadata.len() > MAX_AUDIO_BYTES || metadata.len() < MIN_AUDIO_BYTES {
             return Err(failed(video_id, "cached audio exceeds supported size or is empty").into());
         }
         let duration_ms = self.duration(video_id, &audio).await?;
@@ -287,10 +287,12 @@ impl AudioTranscriptSource {
             .unwrap_or(0);
         let model_identity = match &self.config.backend {
             TranscriptionBackend::WhisperCpp { model, .. } => {
+                // Not its modification time: every image build changes that, and
+                // finished chunks must outlive a deploy.
                 let metadata = fs::metadata(model)
                     .await
                     .map_err(|error| failed(video_id, error))?;
-                format!("{}:{:?}", metadata.len(), metadata.modified().ok())
+                format!("{}:", metadata.len())
             }
             TranscriptionBackend::Voxtype => String::new(),
         };
@@ -321,7 +323,8 @@ impl AudioTranscriptSource {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ChunkCheckpoint>(&bytes).ok())
                 .filter(|checkpoint| {
-                    checkpoint.identity == identity
+                    // Older releases appended the model's modification time.
+                    checkpoint.identity.starts_with(&identity)
                         && checkpoint.start_ms == start_ms
                         && checkpoint.end_ms == end_ms
                         && valid_chunk(&checkpoint.segments, start_ms, end_ms)
@@ -476,6 +479,12 @@ impl AudioTranscriptSource {
             }
         }
     }
+}
+
+/// False for a missing file and for an empty recording kept by an earlier pass.
+async fn holds_a_recording(audio: &Path) -> bool {
+    let metadata = fs::metadata(audio).await;
+    metadata.is_ok_and(|metadata| metadata.len() >= MIN_AUDIO_BYTES)
 }
 
 // Bound incomplete audio across the invocation's shared work directory. Existing
@@ -709,7 +718,7 @@ mod tests {
         fn audio(&self, video: &str) {
             let directory = self.0.join("work").join(video);
             std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(directory.join("audio.wav"), [0; 100]).unwrap();
+            std::fs::write(directory.join("audio.wav"), vec![0; 32_000]).unwrap();
         }
     }
     impl Drop for Fixture {
@@ -791,6 +800,81 @@ echo 'recovered useful speech'
         assert_eq!(std::fs::read_to_string(count).unwrap(), "4");
         assert!(fixture.0.join("cache/video.json").exists());
         assert!(!fixture.0.join("work/video").exists());
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_image_keeps_finished_chunks_and_another_model_does_not() {
+        let fixture = Fixture::new();
+        let count = fixture.0.join("count");
+        let binary = fixture.script(
+            "whisper",
+            &format!(
+                r#"
+echo run >> '{}'
+while [ "$1" != -of ]; do shift; done
+printf '{{"transcription":[{{"offsets":{{"from":0,"to":900}},"text":"speech"}}]}}' > "$2.json"
+"#,
+                count.display()
+            ),
+        );
+        let model = fixture.0.join("model.bin");
+        let mut config = fixture.config();
+        config.backend = TranscriptionBackend::WhisperCpp {
+            binary,
+            model: model.clone(),
+            threads: 2,
+        };
+        // One finished chunk of three, saved as the previous release saved it.
+        let save_first_chunk = |video: &str| {
+            fixture.audio(video);
+            let directory = fixture.0.join("work").join(video);
+            let audio = std::fs::metadata(directory.join("audio.wav")).unwrap();
+            let modified = audio.modified().unwrap().duration_since(UNIX_EPOCH);
+            let checkpoint = ChunkCheckpoint {
+                identity: format!(
+                    "v1:{}:32000:{}:70000:5:Some(SystemTime {{ tv_sec: 1, tv_nsec: 0 }})",
+                    serde_json::to_string(&(&config.backend, 30, None::<String>)).unwrap(),
+                    modified.unwrap().as_nanos()
+                ),
+                start_ms: 0,
+                end_ms: 30_000,
+                segments: Vec::new(),
+            };
+            let saved = serde_json::to_vec(&checkpoint).unwrap();
+            std::fs::write(directory.join("0.json"), saved).unwrap();
+        };
+        let runs = || std::fs::read_to_string(&count).unwrap().lines().count();
+        let source = AudioTranscriptSource::with_config(config.clone());
+
+        std::fs::write(&model, "model").unwrap();
+        save_first_chunk("rebuilt");
+        source.transcribe("rebuilt").await.unwrap();
+        assert_eq!(runs(), 2);
+
+        std::fs::write(&model, "another model").unwrap();
+        save_first_chunk("replaced");
+        source.transcribe("replaced").await.unwrap();
+        assert_eq!(runs(), 5);
+    }
+
+    #[tokio::test]
+    async fn an_empty_cached_recording_is_never_transcribed() {
+        let fixture = Fixture::new();
+        fixture.audio("empty-recording");
+        let audio = fixture.0.join("work/empty-recording/audio.wav");
+        std::fs::write(audio, [0; 78]).unwrap();
+        let count = fixture.0.join("count");
+        let mut config = fixture.config();
+        config.voxtype_binary = fixture
+            .script(
+                "voxtype",
+                &format!("echo run >> '{}'; echo words", count.display()),
+            )
+            .to_string_lossy()
+            .into_owned();
+        let source = AudioTranscriptSource::with_config(config);
+        assert!(source.transcribe("empty-recording").await.is_err());
+        assert!(!count.exists());
     }
 
     #[tokio::test]
