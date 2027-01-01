@@ -17,6 +17,10 @@ const MAX_AUDIO_BYTES: u64 = 1_500_000_000;
 const MAX_DURATION_MS: u32 = 12 * 60 * 60 * 1000;
 /// Room for about four seconds of speech, like a caption line.
 const MAX_LINE_CHARS: usize = 60;
+/// Cohere Transcribe 2 Nano invents sentences for sounds that only resemble
+/// speech. Averaged over a chunk, its token confidence was 0.39 on such a video
+/// and at most 0.74 on reversed speech, against 0.93 or more on clear speech.
+const MIN_CONFIDENCE: f32 = 0.75;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 static CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
 
@@ -556,6 +560,8 @@ struct WhisperSegment {
     text: String,
     #[serde(default)]
     words: Vec<WhisperWord>,
+    #[serde(default)]
+    tokens: Vec<WhisperToken>,
 }
 #[derive(Deserialize)]
 struct WhisperWord {
@@ -568,13 +574,27 @@ struct WhisperOffsets {
     to: u32,
 }
 
+#[derive(Deserialize)]
+struct WhisperToken {
+    p: f32,
+}
+
 impl WhisperSegment {
+    fn is_invented(&self) -> bool {
+        let margins = self.tokens.iter().map(|token| token.p - MIN_CONFIDENCE);
+        margins.sum::<f32>() < 0.0
+    }
+
     /// Splits a segment with timed words into lines of up to `MAX_LINE_CHARS`
     /// that also end with each sentence, so search results can link to the line
-    /// instead of the whole chunk. A segment without word times stays whole.
+    /// instead of the whole chunk. Invented text gives no lines. A segment
+    /// without word times, as from whisper.cpp, stays whole.
     fn into_lines(self) -> Vec<Self> {
         if self.words.is_empty() {
             return vec![self];
+        }
+        if self.is_invented() {
+            return Vec::new();
         }
         let mut lines: Vec<Self> = Vec::new();
         for word in self.words {
@@ -596,6 +616,7 @@ impl WhisperSegment {
                     },
                     text: word.text,
                     words: Vec::new(),
+                    tokens: Vec::new(),
                 }),
             }
         }
@@ -833,6 +854,16 @@ mod tests {
             let line = lines.iter().find(|line| line.text.starts_with(sentence));
             assert!(line.unwrap().start_ms.abs_diff(60_000 + start) < 200);
         }
+    }
+
+    #[test]
+    fn text_invented_for_audio_without_speech_is_dropped() {
+        // Recorded from a video on which Whisper found no speech.
+        let recorded = include_bytes!("../fixtures/nano-invented.json");
+        let whole: serde_json::Value = serde_json::from_slice(recorded).unwrap();
+        assert_ne!(whole["transcription"][0]["text"], "");
+        let lines = parse_whisper_output("id", recorded, 0, 30_000).unwrap();
+        assert_eq!(lines, []);
     }
 
     #[test]

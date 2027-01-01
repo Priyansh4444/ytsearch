@@ -1,503 +1,171 @@
-{
- "transcription": [
-  {
-   "offsets": {
-    "from": 0,
-    "to": 30000
-   },
-   "text": "Freedom they have, the more welfare they have. This, I think, is so deeply embedded in the water supply that it wouldn't occur to anyone to question it. And it's also deeply embedded in our lives. I'll give you some examples of what modern progress has made possible for us. This is my supermarket, not such a big one. I want to say just a word about salad dressing. 170.",
-   "words": [
-    {
-     "text": "Freedom",
-     "offsets": {
-      "from": 0,
-      "to": 340
-     }
-    },
-    {
-     "text": "they",
-     "offsets": {
-      "from": 340,
-      "to": 490
-     }
-    },
-    {
-     "text": "have,",
-     "offsets": {
-      "from": 490,
-      "to": 960
-     }
-    },
-    {
-     "text": "the",
-     "offsets": {
-      "from": 1260,
-      "to": 1340
-     }
-    },
-    {
-     "text": "more",
-     "offsets": {
-      "from": 1340,
-      "to": 1530
-     }
-    },
-    {
-     "text": "welfare",
-     "offsets": {
-      "from": 1530,
-      "to": 1990
-     }
-    },
-    {
-     "text": "they",
-     "offsets": {
-      "from": 1990,
-      "to": 2140
-     }
-    },
-    {
-     "text": "have.",
-     "offsets": {
-      "from": 2140,
-      "to": 2560
-     }
-    },
-    {
-     "text": "This,",
-     "offsets": {
-      "from": 4040,
-      "to": 4420
-     }
-    },
-    {
-     "text": "I",
-     "offsets": {
-      "from": 4480,
-      "to": 4630
-     }
-    },
-    {
-     "text": "think,",
-     "offsets": {
-      "from": 4630,
-      "to": 5110
-     }
-    },
-    {
-     "text": "is",
-     "offsets": {
-      "from": 5230,
-      "to": 5660
-     }
-    },
-    {
-     "text": "so",
-     "offsets": {
-      "from": 5800,
-      "to": 6500
-     }
-    },
-    {
-     "text": "deeply",
-     "offsets": {
-      "from": 7290,
-      "to": 7870
-     }
-    },
-    {
-     "text": "embedded",
-     "offsets": {
-      "from": 7910,
-      "to": 8330
-     }
-    },
-    {
-     "text": "in",
-     "offsets": {
-      "from": 8330,
-      "to": 8430
-     }
-    },
-    {
-     "text": "the",
-     "offsets": {
-      "from": 8430,
-      "to": 8510
-     }
-    },
-    {
-     "text": "water",
-     "offsets": {
-      "from": 8510,
-      "to": 8850
-     }
-    },
-    {
-     "text": "supply",
-     "offsets": {
-      "from": 8850,
-      "to": 9480
-     }
-    },
-    {
-     "text": "that",
-     "offsets": {
-      "from": 9480,
-      "to": 9640
-     }
-    },
-    {
-     "text": "it",
-     "offsets": {
-      "from": 9640,
-      "to": 9730
-     }
-    },
-    {
-     "text": "wouldn't",
-     "offsets": {
-      "from": 9730,
-      "to": 9960
-     }
-    },
-    {
-     "text": "occur",
-     "offsets": {
-      "from": 9960,
-      "to": 10300
-     }
-    },
-    {
-     "text": "to",
-     "offsets": {
-      "from": 10300,
-      "to": 10410
-     }
-    },
-    {
-     "text": "anyone",
-     "offsets": {
-      "from": 10410,
-      "to": 11070
-     }
-    },
-    {
-     "text": "to",
-     "offsets": {
-      "from": 11450,
-      "to": 11550
-     }
-    },
-    {
-     "text": "question",
-     "offsets": {
-      "from": 11550,
-      "to": 12000
-     }
-    },
-    {
-     "text": "it.",
-     "offsets": {
-      "from": 12000,
-      "to": 12180
-     }
-    },
-    {
-     "text": "And",
-     "offsets": {
-      "from": 13390,
-      "to": 13830
-     }
-    },
-    {
-     "text": "it's",
-     "offsets": {
-      "from": 14460,
-      "to": 14670
-     }
-    },
-    {
-     "text": "also",
-     "offsets": {
-      "from": 14720,
-      "to": 15200
-     }
-    },
-    {
-     "text": "deeply",
-     "offsets": {
-      "from": 15200,
-      "to": 15580
-     }
-    },
-    {
-     "text": "embedded",
-     "offsets": {
-      "from": 15580,
-      "to": 16010
-     }
-    },
-    {
-     "text": "in",
-     "offsets": {
-      "from": 16010,
-      "to": 16170
-     }
-    },
-    {
-     "text": "our",
-     "offsets": {
-      "from": 16170,
-      "to": 16420
-     }
-    },
-    {
-     "text": "lives.",
-     "offsets": {
-      "from": 16420,
-      "to": 17060
-     }
-    },
-    {
-     "text": "I'll",
-     "offsets": {
-      "from": 17730,
-      "to": 17790
-     }
-    },
-    {
-     "text": "give",
-     "offsets": {
-      "from": 17790,
-      "to": 17940
-     }
-    },
-    {
-     "text": "you",
-     "offsets": {
-      "from": 17940,
-      "to": 18020
-     }
-    },
-    {
-     "text": "some",
-     "offsets": {
-      "from": 18020,
-      "to": 18220
-     }
-    },
-    {
-     "text": "examples",
-     "offsets": {
-      "from": 18220,
-      "to": 18990
-     }
-    },
-    {
-     "text": "of",
-     "offsets": {
-      "from": 19430,
-      "to": 19590
-     }
-    },
-    {
-     "text": "what",
-     "offsets": {
-      "from": 19590,
-      "to": 19800
-     }
-    },
-    {
-     "text": "modern",
-     "offsets": {
-      "from": 19800,
-      "to": 20270
-     }
-    },
-    {
-     "text": "progress",
-     "offsets": {
-      "from": 20550,
-      "to": 21130
-     }
-    },
-    {
-     "text": "has",
-     "offsets": {
-      "from": 21130,
-      "to": 21520
-     }
-    },
-    {
-     "text": "made",
-     "offsets": {
-      "from": 21520,
-      "to": 21810
-     }
-    },
-    {
-     "text": "possible",
-     "offsets": {
-      "from": 21810,
-      "to": 22320
-     }
-    },
-    {
-     "text": "for",
-     "offsets": {
-      "from": 22320,
-      "to": 22540
-     }
-    },
-    {
-     "text": "us.",
-     "offsets": {
-      "from": 22540,
-      "to": 22720
-     }
-    },
-    {
-     "text": "This",
-     "offsets": {
-      "from": 22720,
-      "to": 22910
-     }
-    },
-    {
-     "text": "is",
-     "offsets": {
-      "from": 22910,
-      "to": 23010
-     }
-    },
-    {
-     "text": "my",
-     "offsets": {
-      "from": 23010,
-      "to": 23210
-     }
-    },
-    {
-     "text": "supermarket,",
-     "offsets": {
-      "from": 23210,
-      "to": 23940
-     }
-    },
-    {
-     "text": "not",
-     "offsets": {
-      "from": 24900,
-      "to": 25090
-     }
-    },
-    {
-     "text": "such",
-     "offsets": {
-      "from": 25090,
-      "to": 25260
-     }
-    },
-    {
-     "text": "a",
-     "offsets": {
-      "from": 25260,
-      "to": 25320
-     }
-    },
-    {
-     "text": "big",
-     "offsets": {
-      "from": 25320,
-      "to": 25520
-     }
-    },
-    {
-     "text": "one.",
-     "offsets": {
-      "from": 25520,
-      "to": 25760
-     }
-    },
-    {
-     "text": "I",
-     "offsets": {
-      "from": 26880,
-      "to": 26940
-     }
-    },
-    {
-     "text": "want",
-     "offsets": {
-      "from": 26940,
-      "to": 27040
-     }
-    },
-    {
-     "text": "to",
-     "offsets": {
-      "from": 27040,
-      "to": 27100
-     }
-    },
-    {
-     "text": "say",
-     "offsets": {
-      "from": 27100,
-      "to": 27340
-     }
-    },
-    {
-     "text": "just",
-     "offsets": {
-      "from": 27560,
-      "to": 27740
-     }
-    },
-    {
-     "text": "a",
-     "offsets": {
-      "from": 27740,
-      "to": 27800
-     }
-    },
-    {
-     "text": "word",
-     "offsets": {
-      "from": 27800,
-      "to": 27980
-     }
-    },
-    {
-     "text": "about",
-     "offsets": {
-      "from": 27980,
-      "to": 28200
-     }
-    },
-    {
-     "text": "salad",
-     "offsets": {
-      "from": 28200,
-      "to": 28560
-     }
-    },
-    {
-     "text": "dressing.",
-     "offsets": {
-      "from": 28560,
-      "to": 29020
-     }
-    },
-    {
-     "text": "170.",
-     "offsets": {
-      "from": 29620,
-      "to": 30000
-     }
-    }
-   ]
-  }
- ]
-}
+{"transcription": [{"offsets": {"from": 0, "to": 30000}, "text": "Freedom they have, the more welfare they have. This, I think, is so deeply embedded in the water supply that it wouldn't occur to anyone to question it. And it's also deeply embedded in our lives. I'll give you some examples of what modern progress has made possible for us. This is my supermarket, not such a big one. I want to say just a word about salad dressing. 170.", "words": [
+{"text": "Freedom", "offsets": {"from": 0, "to": 340}},
+{"text": "they", "offsets": {"from": 340, "to": 490}},
+{"text": "have,", "offsets": {"from": 490, "to": 960}},
+{"text": "the", "offsets": {"from": 1260, "to": 1340}},
+{"text": "more", "offsets": {"from": 1340, "to": 1530}},
+{"text": "welfare", "offsets": {"from": 1530, "to": 1990}},
+{"text": "they", "offsets": {"from": 1990, "to": 2140}},
+{"text": "have.", "offsets": {"from": 2140, "to": 2560}},
+{"text": "This,", "offsets": {"from": 4040, "to": 4420}},
+{"text": "I", "offsets": {"from": 4480, "to": 4630}},
+{"text": "think,", "offsets": {"from": 4630, "to": 5110}},
+{"text": "is", "offsets": {"from": 5230, "to": 5660}},
+{"text": "so", "offsets": {"from": 5800, "to": 6500}},
+{"text": "deeply", "offsets": {"from": 7290, "to": 7870}},
+{"text": "embedded", "offsets": {"from": 7910, "to": 8330}},
+{"text": "in", "offsets": {"from": 8330, "to": 8430}},
+{"text": "the", "offsets": {"from": 8430, "to": 8510}},
+{"text": "water", "offsets": {"from": 8510, "to": 8850}},
+{"text": "supply", "offsets": {"from": 8850, "to": 9480}},
+{"text": "that", "offsets": {"from": 9480, "to": 9640}},
+{"text": "it", "offsets": {"from": 9640, "to": 9730}},
+{"text": "wouldn't", "offsets": {"from": 9730, "to": 9960}},
+{"text": "occur", "offsets": {"from": 9960, "to": 10300}},
+{"text": "to", "offsets": {"from": 10300, "to": 10410}},
+{"text": "anyone", "offsets": {"from": 10410, "to": 11070}},
+{"text": "to", "offsets": {"from": 11450, "to": 11550}},
+{"text": "question", "offsets": {"from": 11550, "to": 12000}},
+{"text": "it.", "offsets": {"from": 12000, "to": 12180}},
+{"text": "And", "offsets": {"from": 13390, "to": 13830}},
+{"text": "it's", "offsets": {"from": 14460, "to": 14670}},
+{"text": "also", "offsets": {"from": 14720, "to": 15200}},
+{"text": "deeply", "offsets": {"from": 15200, "to": 15580}},
+{"text": "embedded", "offsets": {"from": 15580, "to": 16010}},
+{"text": "in", "offsets": {"from": 16010, "to": 16170}},
+{"text": "our", "offsets": {"from": 16170, "to": 16420}},
+{"text": "lives.", "offsets": {"from": 16420, "to": 17060}},
+{"text": "I'll", "offsets": {"from": 17730, "to": 17790}},
+{"text": "give", "offsets": {"from": 17790, "to": 17940}},
+{"text": "you", "offsets": {"from": 17940, "to": 18020}},
+{"text": "some", "offsets": {"from": 18020, "to": 18220}},
+{"text": "examples", "offsets": {"from": 18220, "to": 18990}},
+{"text": "of", "offsets": {"from": 19430, "to": 19590}},
+{"text": "what", "offsets": {"from": 19590, "to": 19800}},
+{"text": "modern", "offsets": {"from": 19800, "to": 20270}},
+{"text": "progress", "offsets": {"from": 20550, "to": 21130}},
+{"text": "has", "offsets": {"from": 21130, "to": 21520}},
+{"text": "made", "offsets": {"from": 21520, "to": 21810}},
+{"text": "possible", "offsets": {"from": 21810, "to": 22320}},
+{"text": "for", "offsets": {"from": 22320, "to": 22540}},
+{"text": "us.", "offsets": {"from": 22540, "to": 22720}},
+{"text": "This", "offsets": {"from": 22720, "to": 22910}},
+{"text": "is", "offsets": {"from": 22910, "to": 23010}},
+{"text": "my", "offsets": {"from": 23010, "to": 23210}},
+{"text": "supermarket,", "offsets": {"from": 23210, "to": 23940}},
+{"text": "not", "offsets": {"from": 24900, "to": 25090}},
+{"text": "such", "offsets": {"from": 25090, "to": 25260}},
+{"text": "a", "offsets": {"from": 25260, "to": 25320}},
+{"text": "big", "offsets": {"from": 25320, "to": 25520}},
+{"text": "one.", "offsets": {"from": 25520, "to": 25760}},
+{"text": "I", "offsets": {"from": 26880, "to": 26940}},
+{"text": "want", "offsets": {"from": 26940, "to": 27040}},
+{"text": "to", "offsets": {"from": 27040, "to": 27100}},
+{"text": "say", "offsets": {"from": 27100, "to": 27340}},
+{"text": "just", "offsets": {"from": 27560, "to": 27740}},
+{"text": "a", "offsets": {"from": 27740, "to": 27800}},
+{"text": "word", "offsets": {"from": 27800, "to": 27980}},
+{"text": "about", "offsets": {"from": 27980, "to": 28200}},
+{"text": "salad", "offsets": {"from": 28200, "to": 28560}},
+{"text": "dressing.", "offsets": {"from": 28560, "to": 29020}},
+{"text": "170.", "offsets": {"from": 29620, "to": 30000}}], "tokens": [
+{"text": "▁Fre", "p": 0.828037},
+{"text": "edom", "p": 1},
+{"text": "▁they", "p": 0.99717},
+{"text": "▁have", "p": 0.999999},
+{"text": ",", "p": 0.900257},
+{"text": "▁the", "p": 0.999995},
+{"text": "▁more", "p": 0.999991},
+{"text": "▁w", "p": 0.999997},
+{"text": "elf", "p": 1},
+{"text": "are", "p": 1},
+{"text": "▁they", "p": 0.999994},
+{"text": "▁have", "p": 1},
+{"text": ".", "p": 0.999974},
+{"text": "▁This", "p": 0.999995},
+{"text": ",", "p": 0.987379},
+{"text": "▁I", "p": 0.999999},
+{"text": "▁think", "p": 0.999999},
+{"text": ",", "p": 0.999987},
+{"text": "▁is", "p": 0.999999},
+{"text": "▁so", "p": 0.999997},
+{"text": "▁deep", "p": 0.99972},
+{"text": "ly", "p": 1},
+{"text": "▁em", "p": 1},
+{"text": "bed", "p": 1},
+{"text": "ded", "p": 1},
+{"text": "▁in", "p": 1},
+{"text": "▁the", "p": 1},
+{"text": "▁water", "p": 0.999999},
+{"text": "▁supply", "p": 1},
+{"text": "▁that", "p": 0.999999},
+{"text": "▁it", "p": 1},
+{"text": "▁wouldn", "p": 0.999985},
+{"text": "'", "p": 1},
+{"text": "t", "p": 1},
+{"text": "▁occur", "p": 0.999996},
+{"text": "▁to", "p": 1},
+{"text": "▁anyone", "p": 0.999984},
+{"text": "▁to", "p": 0.999996},
+{"text": "▁question", "p": 1},
+{"text": "▁it", "p": 1},
+{"text": ".", "p": 0.910011},
+{"text": "▁And", "p": 0.999772},
+{"text": "▁it", "p": 0.99979},
+{"text": "'", "p": 0.999979},
+{"text": "s", "p": 1},
+{"text": "▁also", "p": 0.999999},
+{"text": "▁deep", "p": 1},
+{"text": "ly", "p": 1},
+{"text": "▁em", "p": 1},
+{"text": "bed", "p": 1},
+{"text": "ded", "p": 1},
+{"text": "▁in", "p": 1},
+{"text": "▁our", "p": 1},
+{"text": "▁lives", "p": 1},
+{"text": ".", "p": 0.999997},
+{"text": "▁I", "p": 0.999999},
+{"text": "'", "p": 0.999999},
+{"text": "ll", "p": 1},
+{"text": "▁give", "p": 1},
+{"text": "▁you", "p": 1},
+{"text": "▁some", "p": 1},
+{"text": "▁examples", "p": 0.999999},
+{"text": "▁of", "p": 0.999982},
+{"text": "▁what", "p": 1},
+{"text": "▁modern", "p": 0.999997},
+{"text": "▁progress", "p": 0.999988},
+{"text": "▁has", "p": 1},
+{"text": "▁made", "p": 1},
+{"text": "▁possible", "p": 1},
+{"text": "▁for", "p": 1},
+{"text": "▁us", "p": 1},
+{"text": ".", "p": 0.999979},
+{"text": "▁This", "p": 0.999991},
+{"text": "▁is", "p": 0.999998},
+{"text": "▁my", "p": 0.999996},
+{"text": "▁super", "p": 0.999999},
+{"text": "mar", "p": 0.99999},
+{"text": "ket", "p": 0.999999},
+{"text": ",", "p": 0.68254},
+{"text": "▁not", "p": 0.999978},
+{"text": "▁such", "p": 0.999997},
+{"text": "▁a", "p": 1},
+{"text": "▁big", "p": 1},
+{"text": "▁one", "p": 1},
+{"text": ".", "p": 0.99998},
+{"text": "▁I", "p": 0.999987},
+{"text": "▁want", "p": 0.99999},
+{"text": "▁to", "p": 1},
+{"text": "▁say", "p": 0.999999},
+{"text": "▁just", "p": 0.955542},
+{"text": "▁a", "p": 0.999991},
+{"text": "▁word", "p": 0.999982},
+{"text": "▁about", "p": 1},
+{"text": "▁sal", "p": 0.99999},
+{"text": "ad", "p": 0.999999},
+{"text": "▁dress", "p": 0.999999},
+{"text": "ing", "p": 0.999953},
+{"text": ".", "p": 0.906085},
+{"text": "▁17", "p": 0.679382},
+{"text": "0.", "p": 0.499292}]}]}

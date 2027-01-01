@@ -57,7 +57,9 @@
 - Cloud indexer images contain checksum-verified Cohere Transcribe 2 Nano and
   CrispASR, a whisper.cpp fork with the same arguments. Inference peaks near 1 GB
   of memory, so the worker needs 2 GB. The model returns one block per chunk with
-  timed words, which the indexer splits into caption-length lines. `TRANSCRIBE_MISSING=1` enables the same arguments for queue,
+  timed words, which the indexer splits into caption-length lines. It also invents
+  sentences for some audio without speech, so chunks with low average token
+  confidence are dropped. `TRANSCRIBE_MISSING=1` enables the same arguments for queue,
   daily catalog and idle gap repair. `TRANSCRIPTION_BUDGET_SECONDS=480` is an
   aggregate active-work budget per CLI invocation, shared across all catalog
   creators; caption/cache processing continues when it runs out. `transcription`
