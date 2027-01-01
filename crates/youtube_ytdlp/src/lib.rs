@@ -29,6 +29,8 @@ use youtube_ingest::{
     VideoMetadataSource, Youtuber, stable_youtuber_id,
 };
 
+/// One second of 16 kHz mono 16-bit audio. Less is a header with no recording.
+pub const MIN_AUDIO_BYTES: u64 = 32_000;
 const YOUTUBE_WATCH_URL_PREFIX: &str = "https://www.youtube.com/watch?v=";
 const DEFAULT_YT_DLP_BINARY: &str = "yt-dlp";
 const YT_DLP_BINARY_ENV: &str = "YT_DLP_BINARY";
@@ -238,7 +240,7 @@ impl YtDlpTranscriptSource {
                 )
             })?
             .len();
-        if size <= 44 || size > max_bytes {
+        if size < MIN_AUDIO_BYTES || size > max_bytes {
             return Err(transcript_error(
                 video_id,
                 "downloaded audio exceeds supported size or is empty",
@@ -1401,7 +1403,11 @@ done
 case "$url" in
   *slow) exec sleep 10 ;;
 esac
-head -c 64 /dev/zero > "${output%.*}.wav"
+bytes=32000
+case "$url" in
+  *empty) bytes=78 ;;
+esac
+head -c "$bytes" /dev/zero > "${output%.*}.wav"
 case "$url" in
   *fail) exit 1 ;;
 esac
@@ -1412,14 +1418,14 @@ esac
         let source = YtDlpTranscriptSource::with_binary(binary.to_string_lossy());
         let audio = fixture.join("audio.wav");
         source
-            .download_audio("good", &audio, Duration::from_secs(2), 100)
+            .download_audio("good", &audio, Duration::from_secs(2), 40_000)
             .await
             .unwrap();
-        assert_eq!(fs::metadata(&audio).unwrap().len(), 64);
+        assert_eq!(fs::metadata(&audio).unwrap().len(), 32_000);
         fs::write(&audio, "keep existing complete audio").unwrap();
         assert!(
             source
-                .download_audio("fail", &audio, Duration::from_secs(2), 100)
+                .download_audio("fail", &audio, Duration::from_secs(2), 40_000)
                 .await
                 .is_err()
         );
@@ -1429,7 +1435,13 @@ esac
         );
         assert!(
             source
-                .download_audio("slow", &audio, Duration::from_millis(40), 100)
+                .download_audio("empty", &audio, Duration::from_secs(2), 40_000)
+                .await
+                .is_err()
+        );
+        assert!(
+            source
+                .download_audio("slow", &audio, Duration::from_millis(40), 40_000)
                 .await
                 .is_err()
         );
