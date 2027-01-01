@@ -1,0 +1,72 @@
+/// Counts moments from two bitmaps with a bit per document, lowest bit first:
+/// the documents a search matches, and those it matches by their text. A moment
+/// is a matched line and the matches shortly after it. `spans` has, for every
+/// document, how many documents from it on a moment that starts there can hold.
+///
+/// A broad search asks this of every video at once, so a call takes many.
+/// It is total: any input gives counts or false, never a trap.
+namespace ytsearch.moments
+
+/// Stands for a video whose moments these inputs cannot tell.
+pub const UNCOUNTED: u32 = 4294967295u32
+/// The span of a document that has none on record.
+priv const UNPLANNED: u8 = 255
+
+/// The first set bit from `start` on, or some number from `end` on without one.
+/// `end` must be within `bits`.
+@inline(always)
+@overflow(wrap)
+priv fn next_one(bits: [u8], start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end {
+        // The 64 bits from the byte that holds `at`, less those before it.
+        let byte = at >> 3
+        let window = if bits.len() - byte >= 8 { std.bytes.load_u64_le(bits, byte) } else { last_bytes(bits, byte) }
+        let word = window >> (at & 7)
+        if word != 0u64 { return at + word.trailing_zeros() }
+        at = (byte << 3) + 64
+    }
+    at
+}
+
+/// Fewer than eight bytes from `from` on, as the low end of a word.
+@cold
+priv fn last_bytes(bits: [u8], from: u64) -> u64 {
+    let word: u64 = 0
+    for i in from..bits.len() { word = word | (bits[i].to_u64() << ((i - from) * 8)) }
+    word
+}
+
+/// The moments to show for a video with the documents from `start` up to `end`.
+@inline(always)
+@overflow(wrap)
+priv fn visible(matched: [u8], text: [u8], spans: [u8], start: u64, end: u64) -> u32 {
+    if start > end || end > spans.len() { return UNCOUNTED }
+    let at = next_one(matched, start, end)
+    if at >= end { return 0u32 }
+    let count: u32 = 0
+    while true {
+        at = next_one(text, at, end)
+        if at >= end { break }
+        let span = spans[at]
+        if span == 0 || span == UNPLANNED { return UNCOUNTED }
+        count = count + 1
+        at = at + span.to_u64()
+    }
+    // A video matched only by its title shows one.
+    if count == 0 { 1u32 } else { count }
+}
+
+/// Writes the moments of every video: 0 if nothing matches, `UNCOUNTED` if its
+/// documents are not a run or one it needs has no span. `runs` has two numbers
+/// for each video, its first document and the one after its last. Every text
+/// match must be a match. False if the lengths do not fit together.
+pub fn count(matched: [u8], text: [u8], spans: [u8], runs: [u32], mut moments: [u32]) -> bool {
+    let bytes = spans.len() / 8 + (if spans.len() % 8 == 0 { 0 } else { 1 })
+    if matched.len() < bytes { return false }
+    if text.len() != matched.len() || runs.len() / 2 != moments.len() || runs.len() % 2 != 0 { return false }
+    for video in 0..moments.len() {
+        moments[video] = visible(matched, text, spans, runs[video * 2].to_u64(), runs[video * 2 + 1].to_u64())
+    }
+    true
+}

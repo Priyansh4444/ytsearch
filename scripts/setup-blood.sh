@@ -18,6 +18,12 @@ if [[ "$(uname -sm)" != "Linux x86_64" ]]; then
 fi
 target="${BLOOD_INSTALL_DIR:-$HOME/.blood/toolchains}/v$version"
 if [[ ! -x "$target/blood" ]]; then
+  # Cargo runs the build scripts that call this at the same time.
+  mkdir -p "${target%/*}"
+  exec 9> "$target.lock"
+  flock 9
+fi
+if [[ ! -x "$target/blood" ]]; then
   archive="${TMPDIR:-/tmp}/blood-$version-linux-x86_64.tar.gz"
   verified() { echo "$SHA256  $archive" | sha256sum --check --status; }
   if ! verified 2>/dev/null; then

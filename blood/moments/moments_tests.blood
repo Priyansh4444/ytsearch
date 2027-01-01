@@ -1,0 +1,79 @@
+/// Expected counts are worked out by hand from the lines drawn in each test.
+namespace ytsearch.moments
+
+priv fn set(mut bits: Vec<u8>, document: u64) {
+    bits[document / 8] = bits[document / 8] | (1u8 << (document % 8).to_u8())
+}
+
+priv fn bits(documents: u64, ones: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(documents / 8 + 1, 0u8)
+    for one in ones { set(mut out, one) }
+    move out
+}
+
+test "a moment takes in the matches its span covers" {
+    // One video of 20 lines; a moment holds the line it starts at and two more.
+    let spans: Vec<u8> = Vec.filled(20, 3u8)
+    let text = bits(20, [0, 1, 2, 3, 7, 10, 19])
+    let moments: [u32; 1] = [9]
+    // 0 takes 1 and 2; 3, 7, 10 and 19 each start one.
+    assert count(text, text, spans, [0, 20], mut moments)
+    assert moments[0] == 5
+}
+
+test "title matches, videos without a match and empty videos" {
+    let spans: Vec<u8> = Vec.filled(30, 1u8)
+    let matched = bits(30, [0, 1, 2, 10, 11, 29])
+    let text = bits(30, [10, 11])
+    let moments: [u32; 5] = [9, 9, 9, 9, 9]
+    assert count(matched, text, spans, [0, 10, 10, 20, 20, 29, 29, 30, 30, 30], mut moments)
+    assert moments[0] == 1
+    assert moments[1] == 2
+    assert moments[2] == 0
+    assert moments[3] == 1
+    assert moments[4] == 0
+}
+
+test "every pair of matches, near and across words" {
+    let documents: u64 = 200
+    let spans: Vec<u8> = Vec.filled(documents, 70u8)
+    for first in 0..documents {
+        for second in first + 1..documents {
+            let text = bits(documents, [first, second])
+            // Whole, without the first match, and ending right before the second.
+            let moments: [u32; 3] = [9, 9, 9]
+            let runs = [0u32, 200, (first + 1).to_u32(), 200, 0, second.to_u32()]
+            assert count(text, text, spans, runs, mut moments)
+            assert moments[0] == (if second - first < 70 { 1u32 } else { 2u32 })
+            assert moments[1] == 1
+            assert moments[2] == 1
+        }
+    }
+}
+
+test "what the spans cannot tell is left to the caller" {
+    let spans: Vec<u8> = [1, 255, 1, 0, 1, 1, 1, 1]
+    let matched = bits(8, [0, 1, 2, 3, 4])
+    let moments: [u32; 6] = [9, 9, 9, 9, 9, 9]
+    // Needs the line without a span, the one with none of its own, neither; then
+    // a run that is backwards, one past the end, and one far past it.
+    let runs: [u32; 12] = [0, 2, 3, 4, 4, 5, 1, 0, 0, 9, 4294967294, 4294967295]
+    assert count(matched, matched, spans, runs, mut moments)
+    assert moments[0] == UNCOUNTED
+    assert moments[1] == UNCOUNTED
+    assert moments[2] == 1
+    assert moments[3] == UNCOUNTED
+    assert moments[4] == UNCOUNTED
+    assert moments[5] == UNCOUNTED
+}
+
+test "lengths that do not fit together" {
+    let moments: [u32; 1] = [9]
+    assert !count([1], [1], [1, 1, 1, 1, 1, 1, 1, 1, 1], [0, 9], mut moments)
+    assert !count([1, 0], [1], [1], [0, 1], mut moments)
+    assert !count([1], [1], [1], [0, 1, 0, 1], mut moments)
+    assert !count([1], [1], [1], [0], mut moments)
+    assert moments[0] == 9
+    assert count([1], [1], [1], [0, 1], mut moments)
+    assert moments[0] == 1
+}

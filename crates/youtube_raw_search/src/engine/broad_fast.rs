@@ -87,6 +87,10 @@ impl DocumentBits {
         }
     }
 
+    pub(super) fn words(&self) -> &[u64] {
+        &self.words
+    }
+
     pub(super) fn set(&mut self, document: u32) {
         self.words[(document / 64) as usize] |= 1 << (document % 64);
     }
@@ -131,7 +135,7 @@ impl DocumentBits {
         self.first_in(documents).is_some()
     }
 
-    pub(super) fn first_in(&self, documents: std::ops::Range<u32>) -> Option<u32> {
+    fn first_in(&self, documents: std::ops::Range<u32>) -> Option<u32> {
         let first = documents.start / 64;
         for index in first..documents.end.div_ceil(64) {
             let mut word = *self.words.get(usize::try_from(index).ok()?)?;
@@ -146,33 +150,6 @@ impl DocumentBits {
             }
         }
         None
-    }
-
-    /// Set documents in `documents`, ascending.
-    pub(super) fn ones_in(
-        &self,
-        documents: std::ops::Range<u32>,
-    ) -> impl Iterator<Item = u32> + '_ {
-        let (start, end) = (documents.start, documents.end);
-        let first = (start / 64) as usize;
-        let last = (end as usize).div_ceil(64).min(self.words.len());
-        (first..last).flat_map(move |index| {
-            let base = index as u32 * 64;
-            let mut word = self.words[index];
-            if base < start {
-                word &= u64::MAX << (start - base);
-            }
-            if end - base.min(end) < 64 {
-                word &= (1_u64 << (end - base)) - 1;
-            }
-            std::iter::from_fn(move || {
-                (word != 0).then(|| {
-                    let bit = word.trailing_zeros();
-                    word &= word - 1;
-                    base + bit
-                })
-            })
-        })
     }
 }
 
@@ -348,31 +325,18 @@ impl RawSearchEngine {
         matched: &DocumentBits,
         text: &DocumentBits,
     ) -> Result<(Vec<u32>, usize)> {
-        let videos = (0_u32..).zip(&self.inner.videos).collect::<Vec<_>>();
-        let share = videos
+        let mut moments = vec![0_u32; self.inner.videos.len()];
+        let share = moments
             .len()
             .div_ceil(partition::DocumentPartition::parts())
             .max(1);
-        let counts = partition::in_parallel(videos.chunks(share).collect(), |videos| {
-            let (mut found, mut total_moments) = (Vec::new(), 0_usize);
-            for &(video, meta) in videos {
-                let is_match = match &meta.documents {
-                    video_documents::VideoDocuments::Run(run) => matched.any_in(run.clone()),
-                    video_documents::VideoDocuments::List(list) => {
-                        list.iter().any(|&document| matched.contains(document))
-                    }
-                };
-                if is_match {
-                    found.push(video);
-                    let moments = self.count_moments(text, &meta.documents)?.max(1);
-                    total_moments = total_moments.saturating_add(moments);
-                }
-            }
-            Ok((found, total_moments))
+        let shares = (0..).step_by(share).zip(moments.chunks_mut(share));
+        partition::in_parallel(shares.collect(), |(first_video, moments)| {
+            self.count_moments(matched, text, first_video, moments)
         })?;
-        let total_moments = counts.iter().map(|(_, moments)| moments).sum();
-        let found = counts.into_iter().flat_map(|(found, _)| found).collect();
-        Ok((found, total_moments))
+        let total_moments = moments.iter().copied().map(widen).sum();
+        let found = (0_u32..).zip(moments).filter(|&(_, moments)| moments > 0);
+        Ok((found.map(|(video, _)| video).collect(), total_moments))
     }
 
     /// One plan's text and match sets, and its window bound and mask

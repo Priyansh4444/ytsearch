@@ -1,0 +1,6 @@
+/// Counts the moments a broad search shows for every video.
+Package {
+    name: "ytsearch.moments"
+    src: "."
+    ffi: Ffi { symbols: ["ytsearch_moments_*"] }
+}
