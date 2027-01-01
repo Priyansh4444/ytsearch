@@ -90,6 +90,21 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Facts
 
+Measured 2027-01-01 on a Fly performance-4x machine, moving loops to Blood 0.0.30
+(9.87M documents in schema 10, 1,330 requests, all responses equal):
+
+- A call into a Blood library costs about 20 ns: every export runs `setjmp` and
+  enters and leaves its runtime. Port loops that take a whole batch. Counting
+  moments for a quarter of all videos per call took 0.79x the time of the Rust
+  loop (median of 160 broad queries) and 1.5% fewer cycles over all requests.
+- The algorithm gave that, not the language: the same loop in Rust also took
+  0.79x. Loading 64 bits from the current position removes the branch at
+  word boundaries.
+- Skipping through posting lists did not pay. Alone, a Blood loop reading eight
+  distances at a time was 1.3 to 2.4 times faster on a mix of walks. In the
+  reader, two walks in three end within three postings. Calling it after four
+  postings cost 2% more CPU, and after sixteen it was level, so it was dropped.
+
 Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
 index:
 

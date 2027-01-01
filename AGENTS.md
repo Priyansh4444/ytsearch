@@ -2,8 +2,10 @@
 
 Rust ingestion/API and Raw index, Solid frontend, Cloudflare Worker. Moving to
 Blood one package at a time in `blood/`; `scripts/setup-blood.sh` installs the
-pinned compiler. Cargo builds call it through `crates/youtube_time/build.rs`, so
-they need Clang 16 or newer. Prove each swap against the code it replaces, then delete that code.
+pinned compiler. Cargo builds call it through the `build.rs` of `youtube_time` and
+`youtube_raw_search`, so they need Clang 16 or newer. Each library but the first
+needs its own `--rt-prefix`, or their runtimes clash. Prove each swap against the
+code it replaces, then delete that code.
 `raw` is the only backend. [Architecture](docs/architecture.md) owns boundaries;
 [production inventory](config/fly-production-resources.json) owns resource identities.
 

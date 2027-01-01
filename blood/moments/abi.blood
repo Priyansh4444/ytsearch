@@ -1,0 +1,7 @@
+/// The C interface `youtube_raw_search` links.
+namespace ytsearch.moments.abi
+
+@export("ytsearch_moments_count")
+pub fn count(matched: [u8], text: [u8], spans: [u8], runs: [u32], mut moments: [u32]) -> bool {
+    ytsearch.moments.count(matched, text, spans, runs, mut moments)
+}

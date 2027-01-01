@@ -59,26 +59,42 @@ fn planned_and_unplanned_counts_follow_the_definition() {
         let documents = u32::try_from(corpus.len()).expect("small corpus");
         let mut state = 7_u64;
         for keep_one_in in [1, 2, 5, 40, 1_000] {
-            let mut bits = DocumentBits::new(documents);
+            // One in three matches is in the title only.
+            let mut matched = DocumentBits::new(documents);
+            let mut text = DocumentBits::new(documents);
             for document in 0..documents {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1);
                 if (state >> 33).is_multiple_of(keep_one_in) {
-                    bits.set(document);
+                    matched.set(document);
+                    if !(state >> 50).is_multiple_of(3) {
+                        text.set(document);
+                    }
                 }
             }
-            for video in &engine.inner.videos {
-                let expected = moments_by_definition(
-                    (0_u32..)
-                        .zip(&corpus)
-                        .filter(|&(document, &(id, _))| id == video.id && bits.contains(document))
-                        .map(|(_, &(_, start))| start),
-                );
-                let counted = engine
-                    .count_moments(&bits, &video.documents)
+            let of = |id: &str, bits: &DocumentBits| {
+                let documents = (0_u32..).zip(&corpus);
+                let of_video = documents.filter(|&(_, &(video, _))| video == id);
+                let set = of_video.filter(|&(document, _)| bits.contains(document));
+                moments_by_definition(set.map(|(_, &(_, start))| start))
+            };
+            let expected = engine.inner.videos.iter().map(|video| {
+                let shown = of(&video.id, &text).max(1);
+                let shown = if of(&video.id, &matched) == 0 {
+                    0
+                } else {
+                    shown
+                };
+                u32::try_from(shown).expect("small corpus")
+            });
+            let expected = expected.collect::<Vec<_>>();
+            for first_video in 0..expected.len() {
+                let mut counted = vec![7; expected.len() - first_video];
+                engine
+                    .count_moments(&matched, &text, first_video, &mut counted)
                     .expect("count moments");
-                assert_eq!(counted, expected, "{} one in {keep_one_in}", video.id);
+                assert_eq!(counted, expected[first_video..], "one in {keep_one_in}");
             }
         }
     };
