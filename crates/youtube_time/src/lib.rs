@@ -1,143 +1,30 @@
-//! Small, dependency-free parsers for the two timestamp formats used by YouTube.
+//! The timestamp parsers behind video metadata, written in Blood (`blood/time`).
+
+unsafe extern "C" {
+    fn ytsearch_time_rfc3339_seconds(text: *const u8, len: usize, out: *mut i64) -> bool;
+    fn ytsearch_time_duration_ms(text: *const u8, len: usize, out: *mut u32) -> bool;
+}
 
 /// Parses an RFC 3339 date-time into whole Unix seconds.
 ///
 /// Fractional seconds are accepted and truncated because the search schema stores seconds.
+#[must_use]
 pub fn parse_rfc3339_timestamp(value: &str) -> Option<i64> {
-    let bytes = value.as_bytes();
-    if bytes.len() < 20 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-        return None;
-    }
-    if !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
-        || bytes.get(13) != Some(&b':')
-        || bytes.get(16) != Some(&b':')
-    {
-        return None;
-    }
-
-    let year = decimal(bytes, 0, 4)? as i64;
-    let month = decimal(bytes, 5, 2)?;
-    let day = decimal(bytes, 8, 2)?;
-    let hour = decimal(bytes, 11, 2)?;
-    let minute = decimal(bytes, 14, 2)?;
-    let second = decimal(bytes, 17, 2)?;
-    if year == 0
-        || !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-
-    let mut cursor = 19;
-    if bytes.get(cursor) == Some(&b'.') {
-        cursor += 1;
-        let fraction_start = cursor;
-        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
-            cursor += 1;
-        }
-        if cursor == fraction_start {
-            return None;
-        }
-    }
-
-    let offset_seconds = match bytes.get(cursor) {
-        Some(b'Z' | b'z') if cursor + 1 == bytes.len() => 0_i64,
-        Some(sign @ (b'+' | b'-')) if cursor + 6 == bytes.len() => {
-            if bytes.get(cursor + 3) != Some(&b':') {
-                return None;
-            }
-            let offset_hour = decimal(bytes, cursor + 1, 2)?;
-            let offset_minute = decimal(bytes, cursor + 4, 2)?;
-            if offset_hour > 23 || offset_minute > 59 {
-                return None;
-            }
-            let offset = i64::from(offset_hour * 3600 + offset_minute * 60);
-            if *sign == b'+' { offset } else { -offset }
-        }
-        _ => return None,
-    };
-
-    let days = days_from_civil(year, month, day);
-    days.checked_mul(86_400)?
-        .checked_add(i64::from(hour * 3600 + minute * 60 + second))?
-        .checked_sub(offset_seconds)
+    let mut seconds = 0;
+    // SAFETY: `value` is readable for its length, `seconds` is exclusive, and the
+    // callee keeps neither pointer. A trap inside Blood returns false.
+    let parsed =
+        unsafe { ytsearch_time_rfc3339_seconds(value.as_ptr(), value.len(), &raw mut seconds) };
+    parsed.then_some(seconds)
 }
 
 /// Parses YouTube's ISO-8601 `PT#H#M#S` video duration into milliseconds.
+#[must_use]
 pub fn parse_duration_ms(value: &str) -> Option<u32> {
-    let value = value.strip_prefix("PT")?;
-    if value.is_empty() {
-        return None;
-    }
-    let mut amount = 0_u32;
-    let mut has_amount = false;
-    let mut millis = 0_u32;
-    let mut last_unit = 0_u8;
-
-    for byte in value.bytes() {
-        if byte.is_ascii_digit() {
-            has_amount = true;
-            amount = amount
-                .checked_mul(10)?
-                .checked_add(u32::from(byte - b'0'))?;
-            continue;
-        }
-        if !has_amount {
-            return None;
-        }
-        let (unit_order, unit_millis) = match byte {
-            b'H' => (1, 3_600_000_u32),
-            b'M' => (2, 60_000_u32),
-            b'S' => (3, 1_000_u32),
-            _ => return None,
-        };
-        if unit_order <= last_unit {
-            return None;
-        }
-        millis = millis.checked_add(amount.checked_mul(unit_millis)?)?;
-        amount = 0;
-        has_amount = false;
-        last_unit = unit_order;
-    }
-
-    (!has_amount).then_some(millis)
-}
-
-fn decimal(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
-    let mut value = 0_u32;
-    for byte in bytes.get(start..start.checked_add(len)?)? {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value
-            .checked_mul(10)?
-            .checked_add(u32::from(*byte - b'0'))?;
-    }
-    Some(value)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        _ => 31,
-    }
-}
-
-// Howard Hinnant's civil-calendar conversion, shifted to the Unix epoch.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month = i64::from(month);
-    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    let mut millis = 0;
+    // SAFETY: as in `parse_rfc3339_timestamp`.
+    let parsed = unsafe { ytsearch_time_duration_ms(value.as_ptr(), value.len(), &raw mut millis) };
+    parsed.then_some(millis)
 }
 
 #[cfg(test)]

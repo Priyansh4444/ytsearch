@@ -1,5 +1,7 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /app
+# Blood, which builds crates/youtube_time, compiles through Clang 16 or newer.
+RUN apt-get update && apt-get install -y --no-install-recommends clang-16
 COPY . .
 RUN cargo build --locked --release -p youtube_api -p youtube_cli
 

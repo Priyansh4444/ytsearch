@@ -31,7 +31,7 @@ grep -Fq 'gosu rawsearch test -r /opt/semantic/qdrant.yaml' "$search_dockerfile"
 
 repository="$tmp/repository"
 mkdir -p "$repository/.cargo" "$repository/crates/stub/src" "$repository/target/release" "$tmp/bin" \
-  "$repository/config"
+  "$repository/config" "$repository/blood"
 cp -R "$REPOSITORY_ROOT/scripts" "$repository/scripts"
 cp "$REPOSITORY_ROOT/config/qdrant-semantic.reader.yaml" "$repository/config/"
 cp "$REPOSITORY_ROOT"/Dockerfile.raw-{indexer,search}-overlay \
@@ -40,6 +40,7 @@ printf '[build]\n' > "$repository/.cargo/config.toml"
 printf '[workspace]\n' > "$repository/Cargo.toml"
 printf 'version = 4\n' > "$repository/Cargo.lock"
 printf '\n' > "$repository/crates/stub/src/lib.rs"
+printf '\n' > "$repository/blood/workspace.blood"
 printf 'target/\n' > "$repository/.gitignore"
 printf 'host-linked\n' > "$repository/target/release/ytsearch"
 git -C "$repository" init -q
@@ -103,6 +104,7 @@ check_build() {
     --image-label "$label" --build-only --push --remote-only > "$tmp/expected-args"
   diff "$tmp/expected-args" "$tmp/fly-args"
   printf '%s\n' ./.cargo/config.toml ./Cargo.lock ./Cargo.toml \
+    ./blood/workspace.blood ./scripts/setup-blood.sh \
     ./crates/stub/src/lib.rs ./Dockerfile ./fly.toml "./$entrypoint" \
     "./$entrypoint_source" | sort > "$tmp/expected-context"
   if [[ "$role" = indexer ]]; then
@@ -135,7 +137,7 @@ jq -e '.app == "ytsearch-indexer-raw-production"' "$tmp/default-app.json" >/dev/
 
 # Every input that reaches the image, and the build scripts themselves, must be
 # committed.
-for path in crates/stub/src/lib.rs Dockerfile.raw-search-overlay \
+for path in crates/stub/src/lib.rs blood/workspace.blood scripts/setup-blood.sh Dockerfile.raw-search-overlay \
   Dockerfile.raw-indexer-overlay scripts/raw-search-entrypoint.sh \
   scripts/cloud-index-queue-entrypoint.sh scripts/build-raw-overlay.sh \
   scripts/build-whisper-cpp.sh scripts/semantic-sidecar.sh \
