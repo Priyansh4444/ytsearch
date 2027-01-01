@@ -27,7 +27,7 @@ pub(crate) type RemoteJobResponse = RawPublicationJob;
 
 const BACKEND: &str = "raw";
 const STATE_VERSION: u8 = 1;
-const GENERATION_SCHEMA_VERSION: u8 = 10;
+const GENERATION_SCHEMA_VERSION: u8 = 11;
 const STATE_FILE: &str = "job.json";
 const SNAPSHOT_FILE: &str = "mutations.sqlite3";
 const GENERATION_DIRECTORY: &str = "generation";
@@ -665,6 +665,7 @@ fn validate_persisted_job(job: &PersistedJob) -> Result<(), IndexStoreError> {
     let (schema_version, generation_files): (u8, &[&str]) =
         match job.compatibility.generation_format.as_str() {
             crate::RAW_GENERATION_FORMAT => (GENERATION_SCHEMA_VERSION, &RAW_GENERATION_FILES),
+            "raw-index-schema-10-v1" => (10, &RAW_GENERATION_FILES),
             "raw-index-schema-9-v1" => (9, &RAW_GENERATION_FILES),
             "raw-index-schema-8-v1" | "raw-index-schema-8-v2" => (8, &LEGACY_SCHEMA_EIGHT_FILES),
             "raw-index-schema-7-v1" | "raw-index-schema-7-v2" => (7, LEGACY_SCHEMA_SEVEN_FILES),

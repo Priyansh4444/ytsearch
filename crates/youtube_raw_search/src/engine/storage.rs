@@ -229,7 +229,7 @@ impl RawSearchEngine {
         let manifest: Manifest =
             serde_json::from_slice(&fs::read(index_path.join(MANIFEST_FILE))?)?;
         let legacy = manifest.is_legacy();
-        if matches!(validation, ManifestValidation::VerifiedByBuilder) && legacy {
+        if matches!(validation, ManifestValidation::VerifiedByBuilder) && !manifest.is_current() {
             return Err(Error::Corrupt(format!(
                 "newly built index does not use schema version {SCHEMA_VERSION}"
             )));

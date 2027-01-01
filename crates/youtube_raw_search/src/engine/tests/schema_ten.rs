@@ -1,6 +1,7 @@
-//! Schema 10 holds what schemas 6 to 9 held. The fixture is a generation that
-//! the last schema-9 builder wrote, so the old encodings are its bytes and not
-//! this code's idea of them.
+//! Schemas 10 and 11 hold what schemas 6 to 9 held. The fixture is a generation
+//! that the last schema-9 builder wrote, so the old encodings are its bytes and
+//! not this code's idea of them. Schema 10 is schema 11 with the bigram sidecars
+//! of schema 9.
 
 use super::accelerators::TEST_CONFIG;
 use super::*;
@@ -97,8 +98,8 @@ fn a_schema_nine_generation_reencodes_to_the_same_facts_and_answers() {
     for params in queries() {
         assert_eq!(
             legacy.search(&params).expect("schema 9 search"),
-            current.search(&params).expect("schema 10 search"),
-            "schema 10 changed the answer to {params:?}"
+            current.search(&params).expect("current search"),
+            "the current schema changed the answer to {params:?}"
         );
     }
     // The point of it all.
@@ -132,6 +133,51 @@ fn every_older_schema_still_opens_and_answers() {
             six.search(&params).expect("schema 6 search")["found"],
             expected["found"],
             "schema 6 finds something else for {params:?}"
+        );
+    }
+}
+
+/// The generation that the last schema-10 builder made of the same corpus.
+fn schema_ten_generation(legacy: &RawSearchEngine, root: &TempDir) -> RawSearchEngine {
+    drop(reencoded(legacy, root));
+    let index = root.path().join("schema-10");
+    fs::create_dir(&index).unwrap();
+    for name in GENERATION_FILES.iter().chain([&MANIFEST_FILE]) {
+        let sidecar = [bigram::TEXT_BIGRAM_FILE, bigram::TITLE_BIGRAM_FILE].contains(name);
+        let generation = if sidecar { "legacy" } else { "reencoded" };
+        fs::copy(root.path().join(generation).join(name), index.join(name)).unwrap();
+    }
+    let manifest_path = index.join(MANIFEST_FILE);
+    let mut manifest: Manifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.schema_version = 10;
+    manifest.files = manifest_files(&index, &GENERATION_FILES).unwrap();
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(
+        RawSearchEngine::open_newly_built(&index).is_err(),
+        "a builder's schema-10 generation was accepted"
+    );
+    RawSearchEngine::open(&index).expect("open schema 10")
+}
+
+#[test]
+fn a_schema_ten_generation_opens_and_answers_as_schema_eleven() {
+    let (root, legacy) = legacy_generation(9);
+    let ten = schema_ten_generation(&legacy, &root);
+    let eleven = RawSearchEngine::open(&root.path().join("reencoded")).unwrap();
+    same_generation(&ten, &eleven).expect("the same facts");
+
+    let term = |term| eleven.inner.lexicon.lookup(term).unwrap().unwrap().term;
+    let pair = bigram::BigramKey::new(term("the"), term("end"));
+    for engine in [&ten, &eleven] {
+        let pairs = engine.inner.text_bigrams.as_ref().unwrap();
+        assert!(pairs.covers(pair).unwrap() && !pairs.lookup(pair).unwrap().is_empty());
+    }
+    for params in queries() {
+        assert_eq!(
+            ten.search(&params).expect("schema 10 search"),
+            eleven.search(&params).expect("schema 11 search"),
+            "schema 11 changed the answer to {params:?}"
         );
     }
 }

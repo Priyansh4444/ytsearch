@@ -1,7 +1,7 @@
 # Index format
 
-The files of a Raw generation, why schema 10 is laid out as it is, and how
-production moves to it and back. Code: `crates/youtube_raw_search/src/format.rs`
+The files of a Raw generation, why schemas 10 and 11 are laid out as they are,
+and how production moves to them and back. Code: `crates/youtube_raw_search/src/format.rs`
 and the modules named below.
 
 ## Schema 10
@@ -43,21 +43,64 @@ The new reader is slower on an older schema (CPU 1.24x on schema 9), because it
 keeps only a plain decoder for it. That lasts from the reader's deploy until the
 next publication, and after a rollback of the data alone.
 
+## Schema 11
+
+Schema 11 is schema 10 with a smaller `bigrams.text.bin` and `bigrams.title.bin`.
+The other twelve files are byte for byte the same.
+
+These two files list, for every pair of common words, the lines or titles where
+the pair is adjacent and the position where it first ends. Schema 10 wrote a
+distance and a position per posting as varints: at least two bytes, when the
+position needs five bits. Schema 11 stores each list as an
+[Elias-Fano](https://arxiv.org/abs/1206.4300) list whose fixed-width fields hold
+an ID's low bits and its position together. `engine/pair_list.rs` documents the
+bytes.
+
+A search looks these lists up for the lines it has already matched, so it now
+passes 64 bits of list at a time instead of decoding every posting before the one
+it wants. Elias-Fano was rejected for `postings.bin`
+([research](https://github.com/Priyansh4444/ytsearch/pull/175)) because that
+rewrites the loop every search runs; no such loop reads these files.
+
+Measured on a copy of production's index (9,874,203 lines, 2027-01-01), each
+converted from the same schema-9 generation:
+
+| File | Schema 10 | Schema 11 |
+| --- | --- | --- |
+| `bigrams.text.bin` (278,777 pairs, 113,391,091 postings) | 304.3 MB | 250.8 MB |
+| `bigrams.title.bin` (25,657 pairs, 126,085 postings) | 0.97 MB | 0.93 MB |
+| The other twelve and the manifest | 1,161.2 MB | 1,161.2 MB |
+| **Total** | **1,466.5 MB** | **1,413.0 MB (3.6% smaller)** |
+
+Priced on the same index and left alone, because each one changes what a scoring
+loop reads (estimates, not built):
+
+| Change | Would save |
+| --- | --- |
+| First positions in 6 bits instead of 8 (`positions.bin`). Five bits save no more: 1.4% of positions are above 30 and would have to be listed. | 43 MB |
+| A line's video and start in 32 bits plus a base per 32 lines (`documents.meta`). The 50,793 videos make 51,151 runs of lines, so some blocks need the wide form. | about 38 MB |
+| Checkpoints without the three numbers a schema-10 reader can derive (`accelerators.bin`) | about 15 MB |
+
 ## Proof
 
 | Claim | Check |
 | --- | --- |
-| Every line, term, posting, position and bitmap is equal | `youtube-raw-search reencode <index> <new-index>` converts an index, reads both back and fails on any difference. Passed on production's index: 173,008,556 postings. |
-| Searches are equal | `RAW_INDEX=<schema-9> RAW_INDEX_B=<schema-10> scripts/perf/reader-ab.sh <old-reader> <new-reader>`: 330 of 330 responses identical. `scripts/raw-schema-differential.sh` compares through the API. |
-| Older generations still open | `schema_ten.rs` reads a schema-9 index written by the previous release (`crates/youtube_raw_search/tests/fixtures/schema-9`) |
-| Damaged files fail instead of panicking or lying | `engine/postings.rs` tests change every byte of a list; startup verifies every checksum |
+| Every line, term, posting, position, word pair and bitmap is equal | `youtube-raw-search reencode <index> <new-index>` converts an index, reads both back and fails on any difference. Passed on production's index: 173,008,556 postings into schema 10 and 173,093,652 into schema 11. |
+| Searches are equal | `RAW_INDEX=<schema-9> RAW_INDEX_B=<schema-10> scripts/perf/reader-ab.sh <old-reader> <new-reader>`: 330 of 330 responses identical. Schema 10 against 11: 1,910 of 1,910, with creator filters, typos, empty results, and quoted and unquoted stopwords among them. `scripts/raw-schema-differential.sh` compares through the API. |
+| Older generations still open | `schema_ten.rs` reads a schema-9 index written by that release (`crates/youtube_raw_search/tests/fixtures/schema-9`), and a schema-10 index with its bigram files |
+| Damaged files fail instead of panicking or lying | `engine/postings.rs` and `engine/pair_list.rs` tests change every byte or bit of a list; startup verifies every checksum |
 | The migration below, forward and back | `scripts/rehearse-schema-migration.sh <old-bin-dir> <new-bin-dir>` runs both releases' binaries over one state directory |
 
 ## Migration
 
 Nothing converts an index in production. Every publication builds a whole
-generation from the mutation store, so the first one after the rollout is
-schema 10. `reencode` is a proof tool.
+generation from the mutation store, so the first one after the rollout has the
+new schema. `reencode` is a proof tool.
+
+Production still serves schema 9 (2027-01-01). Releasing this code moves it
+straight to schema 11; the steps and the way back are the same from 9 and from
+10, and both were rehearsed. Where this section says schema 10, read the schema
+of the release being deployed.
 
 Order: run `keep`, deploy the reader, deploy the queue worker, let one
 publication finish, compare searches.
@@ -95,7 +138,7 @@ generation advances before treating the migration as complete.
 
 | State when the new release starts | What happens | Checked |
 | --- | --- | --- |
-| Active generation is schema 6, 7 or 9 | It serves unchanged until the next publication | rehearsed 2 |
+| Active generation is schema 6, 7, 9 or 10 | It serves unchanged until the next publication | rehearsed 2 |
 | Nothing new to publish | Schema 9 keeps serving; `prepare` answers with a conflict | by reading |
 | No active generation, only the base index in the image (schema 6) | The base serves; the first publication is schema 10 | by reading; rehearsed 1 does it with the old release |
 | New reader, old worker | The worker stops before it builds: `deploy matching reader and worker`. Mutations wait. | rehearsed 3 |

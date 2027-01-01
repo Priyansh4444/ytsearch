@@ -348,13 +348,14 @@ async fn restart_retires_a_manifest_accepted_job_of_an_older_schema() {
     // Schema-8 jobs are what a reader advertising schema-8-v2 persisted before
     // publication was pinned back to schema 7; schema-7-v2 jobs are what a
     // reader persisted before the schema-9 switch; schema-9 jobs are what it
-    // persisted before schema 10.
+    // persisted before schema 10, and schema-10 jobs before schema 11.
     for (legacy_format, schema) in [
         ("raw-index-schema-7-v1", 7),
         ("raw-index-schema-7-v2", 7),
         ("raw-index-schema-8-v1", 8),
         ("raw-index-schema-8-v2", 8),
         ("raw-index-schema-9-v1", 9),
+        ("raw-index-schema-10-v1", 10),
     ] {
         let fixture = fixture();
         replace(
@@ -377,7 +378,7 @@ async fn restart_retires_a_manifest_accepted_job_of_an_older_schema() {
             &legacy.compatibility,
         );
         legacy.status = RemoteJobStatus::ManifestAccepted;
-        let mut manifest = if schema == 9 {
+        let mut manifest = if schema >= 9 {
             manifest
         } else {
             without_sidecars(manifest)

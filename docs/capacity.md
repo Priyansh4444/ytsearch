@@ -9,7 +9,7 @@ numbers when you remeasure; projections assume linear growth from them.
 | --- | --- | --- |
 | Searches | 1,223 in 30 days (about 41 a day); API p50 29 ms, p95 269 ms | Axiom `search_query` events |
 | Corpus | 9.37M documents, 69 creators | production `out_of`, `/api/youtubers` |
-| Index size | schema 9, in production: 2.5 GB for 9.87M documents, 251 B per document. [Schema 10](index-format.md): 1.5 GB, 148 B per document, about 19 MB per creator | copy of production's volume (2026-12-22) |
+| Index size | schema 9, in production: 2.5 GB for 9.87M documents, 251 B per document. [Schema 10](index-format.md): 1.5 GB, 148 B per document, about 19 MB per creator. Schema 11: 1.4 GB, 143 B per document | copy of production's volume (2026-12-22; schema 11 2027-01-01) |
 | Reader | 4 shared vCPUs, 2 GiB since 2026-11-24 (4 GiB from 2026-11-17, 2.5 GiB before); about 1.3 GB of process memory including about 0.9 GB for the hybrid-search sidecar, index memory-mapped into the rest |  `fly.raw-search.toml`, [reader playbook](playbooks/reader-performance.md) |
 | Publication | rebuilds the whole generation: 71 minutes for 9.37M documents on the queue worker's 2 shared vCPUs (2026-10-07; 70–80 s on a dedicated builder in the schema-6 era) | queue worker logs |
 | Cold start | up to 193 s to checksum and open a generation (2 GB canary, 2026-08-31) | [release gate](operations/raw-publication-release.md) |

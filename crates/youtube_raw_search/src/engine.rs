@@ -122,11 +122,12 @@ const MAX_PHRASE_SLOP: u8 = 8;
 /// Schemas 6, 7 and 9 hold the same facts in larger encodings: 6 has no bigram
 /// sidecars, 7 adds them, and 9 adds the accelerators. The reader opens them so
 /// that the image's base index, and generations published before schema 10, keep
-/// serving; nothing writes them. Schemas 5 and 8 are retired.
-const SCHEMA_VERSION: u8 = 10;
+/// serving; nothing writes them. Schema 10 is schema 11 with larger bigram
+/// sidecars. Schemas 5 and 8 are retired.
+const SCHEMA_VERSION: u8 = 11;
 /// The first nine files are the index, the next two the bigram sidecars, and
-/// the last three the accelerators, which change no response. A schema-10
-/// generation has the accelerators unless it was built without them.
+/// the last three the accelerators, which change no response. A generation of
+/// schema 10 or 11 has the accelerators unless it was built without them.
 const GENERATION_FILES: [&str; 14] = [
     CHANNELS_FILE,
     VIDEOS_FILE,
@@ -236,6 +237,7 @@ mod byte_column;
 mod conjunction;
 mod document_store;
 mod moments;
+mod pair_list;
 mod partition;
 mod plan_bounds;
 mod postings;

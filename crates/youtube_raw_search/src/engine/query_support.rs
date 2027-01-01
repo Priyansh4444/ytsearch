@@ -1224,8 +1224,14 @@ pub(super) fn directory_size(path: &Path) -> Result<u64> {
 }
 
 impl Manifest {
+    /// Whether this is the schema that builders write.
+    pub(super) const fn is_current(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION
+    }
+
+    /// Whether lines, postings and positions have the encodings of schemas 6 to 9.
     pub(super) const fn is_legacy(&self) -> bool {
-        self.schema_version < SCHEMA_VERSION
+        self.schema_version < 10
     }
 
     pub(super) fn is_accelerated(&self) -> bool {
@@ -1237,10 +1243,10 @@ impl Manifest {
         match self.schema_version {
             6 => Ok(GENERATION_FILES.split_at(9).0),
             7 => Ok(GENERATION_FILES.split_at(11).0),
-            SCHEMA_VERSION if !self.is_accelerated() => Ok(GENERATION_FILES.split_at(11).0),
-            9 | SCHEMA_VERSION => Ok(&GENERATION_FILES),
+            10 | SCHEMA_VERSION if !self.is_accelerated() => Ok(GENERATION_FILES.split_at(11).0),
+            9 | 10 | SCHEMA_VERSION => Ok(&GENERATION_FILES),
             schema => Err(Error::Corrupt(format!(
-                "unsupported schema version {schema}; this reader opens schemas 6, 7, 9 and 10"
+                "unsupported schema version {schema}; this reader opens schemas 6, 7 and 9 to 11"
             ))),
         }
     }
