@@ -24,16 +24,26 @@ if [[ ! -x "$target/blood" ]]; then
   flock 9
 fi
 if [[ ! -x "$target/blood" ]]; then
-  archive="${TMPDIR:-/tmp}/blood-$version-linux-x86_64.tar.gz"
-  verified() { echo "$SHA256  $archive" | sha256sum --check --status; }
-  if ! verified 2>/dev/null; then
-    curl -fsSL --retry 3 -o "$archive" \
-      "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
-    verified || { echo "$archive does not match its recorded digest" >&2; exit 1; }
+  # Keep verified bytes and extraction private until the final directory is
+  # ready. Staging on the destination filesystem makes publication atomic.
+  work="$(mktemp -d "${target%/*}/.blood-$version.XXXXXXXX")"
+  trap 'rm -rf -- "$work"' EXIT
+  trap 'exit 130' INT TERM
+  archive="$work/blood.tar.gz"
+  curl -fsSL --retry 3 -o "$archive" \
+    "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
+  digest="$(sha256sum < "$archive")"
+  if [[ "${digest%% *}" != "$SHA256" ]]; then
+    echo "Blood archive does not match its recorded digest" >&2
+    exit 1
   fi
-  mkdir -p "$target.new"
-  tar -xzf "$archive" -C "$target.new"
-  mv -T "$target.new" "$target"
+  mkdir "$work/extracted"
+  tar -xzf "$archive" -C "$work/extracted"
+  if [[ ! -x "$work/extracted/blood" ]]; then
+    echo "Blood archive lacks its executable" >&2
+    exit 1
+  fi
+  mv -T "$work/extracted" "$target"
 fi
 "$target/blood" --version >&2
 printf '%s\n' "$target"
