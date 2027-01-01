@@ -2,6 +2,7 @@
 set -eu
 
 python3 scripts/test-check-rust-lints.py
+scripts/test-setup-blood.sh
 scripts/check-blood.sh
 bun run check:precommit
 # A signal trap that only cleans up lets the script resume after the signal.
