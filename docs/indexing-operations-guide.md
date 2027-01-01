@@ -272,8 +272,8 @@ relevance matrix's totals and first results. Deployment order is in
 ## Audio fallback
 
 Cloud queue, daily catalog and idle repair can recover public English speech
-without caption tracks using the pinned whisper.cpp/base.en runtime in the indexer
-image. Enable with `TRANSCRIBE_MISSING=1`; keep `JOBS=1 CHANNEL_JOBS=1`.
+without caption tracks using the pinned CrispASR runtime and Cohere Transcribe 2 Nano
+model in the indexer image. Enable with `TRANSCRIBE_MISSING=1`; keep `JOBS=1 CHANNEL_JOBS=1`.
 The shared `TRANSCRIPTION_BUDGET_SECONDS` (default 480) bounds each CLI invocation,
 not each video. Incomplete work checkpoints and resumes on later passes; it does
 not become a successful empty transcript or clear the failure record. Read

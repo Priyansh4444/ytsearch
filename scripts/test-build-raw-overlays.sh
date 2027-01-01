@@ -108,7 +108,7 @@ check_build() {
     ./crates/stub/src/lib.rs ./Dockerfile ./fly.toml "./$entrypoint" \
     "./$entrypoint_source" | sort > "$tmp/expected-context"
   if [[ "$role" = indexer ]]; then
-    printf '%s\n' ./scripts/build-whisper-cpp.sh >> "$tmp/expected-context"
+    printf '%s\n' ./scripts/build-transcriber.sh >> "$tmp/expected-context"
   else
     printf '%s\n' ./scripts/semantic-sidecar.sh ./scripts/prepare-semantic-assets.py \
       ./config/qdrant-semantic.reader.yaml >> "$tmp/expected-context"
@@ -140,7 +140,7 @@ jq -e '.app == "ytsearch-indexer-raw-production"' "$tmp/default-app.json" >/dev/
 for path in crates/stub/src/lib.rs blood/workspace.blood scripts/setup-blood.sh Dockerfile.raw-search-overlay \
   Dockerfile.raw-indexer-overlay scripts/raw-search-entrypoint.sh \
   scripts/cloud-index-queue-entrypoint.sh scripts/build-raw-overlay.sh \
-  scripts/build-whisper-cpp.sh scripts/semantic-sidecar.sh \
+  scripts/build-transcriber.sh scripts/semantic-sidecar.sh \
   scripts/prepare-semantic-assets.py config/qdrant-semantic.reader.yaml \
   scripts/require-committed-rust-build-inputs.sh; do
   cp "$repository/$path" "$tmp/original"
@@ -148,7 +148,7 @@ for path in crates/stub/src/lib.rs blood/workspace.blood scripts/setup-blood.sh 
   case "$path" in
     *search*|*semantic*) roles=(reader) ;;
     *indexer*|*cloud-index*) roles=(indexer) ;;
-    *whisper*) roles=(indexer) ;;
+    *transcriber*) roles=(indexer) ;;
     *) roles=(reader indexer) ;;
   esac
   for role in "${roles[@]}"; do
