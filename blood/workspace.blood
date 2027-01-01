@@ -1,4 +1,4 @@
 Workspace {
-    members: ["profile", "time"]
+    members: ["fuzzy", "profile", "time"]
     toolchain: "0.0.30"
 }

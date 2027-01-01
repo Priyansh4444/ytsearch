@@ -1,0 +1,6 @@
+/// The typo-tolerant term trie of the raw search index (`fuzzy.bin`).
+Package {
+    name: "ytsearch.fuzzy"
+    src: "."
+    ffi: Ffi { symbols: ["ytsearch_fuzzy_*"] }
+}
