@@ -59,6 +59,7 @@ jq -e '
   and .env.RAW_SEARCH_API_URL == "http://d89303da029328.vm.ytsearch-raw-production.internal:8108"
   and .env.QUEUE_ONE_REQUEST_PER_PASS == "0"
   and .env.LIMIT == "1000"
+  and .env.WHISPER_THREADS == "1"
   and .env.DAILY_UPDATE_ENABLED == "1"
   and .env.DAILY_UPDATE_INTERVAL_SECONDS == "259200"
   and .env.IDLE_EXIT_AFTER_SECONDS == "60"

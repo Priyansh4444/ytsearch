@@ -55,11 +55,16 @@
   without requiring an ASR runtime. Private, members-only, paid, deleted,
   bot-challenged and rate-limited outcomes retain their access/cooldown policy.
 - Cloud indexer images contain checksum-verified Cohere Transcribe 2 Nano and
-  CrispASR, a whisper.cpp fork with the same arguments. Inference peaks near 1 GB
-  of memory, so the worker needs 2 GB. The model returns one block per chunk with
-  timed words, which the indexer splits into caption-length lines. It also invents
-  sentences for some audio without speech, so chunks with low average token
-  confidence are dropped. `TRANSCRIBE_MISSING=1` enables the same arguments for queue,
+  CrispASR, a whisper.cpp fork with the same arguments. Each chunk peaks at
+  555 MB: 215 MB of its own, and the model file, which stays mapped from disk so
+  the kernel can reclaim it. Measure memory again before changing the
+  quantization. CrispASR copies and rearranges Q8_0 and Q4_K weights, so Q8_0
+  peaks at 1 GB and holds 697 MB, and Q4_K holds 480 MB. Keep `WHISPER_THREADS=1`
+  on the worker: its CPU is throttled to about an eighth of a core, and a second
+  thread spends part of that waiting for the first. The model returns one block
+  per chunk with timed words, which the indexer splits into caption-length lines.
+  It also invents sentences for some audio without speech, so chunks with low
+  average token confidence are dropped. `TRANSCRIBE_MISSING=1` enables the same arguments for queue,
   daily catalog and idle gap repair. `TRANSCRIPTION_BUDGET_SECONDS=480` is an
   aggregate active-work budget per CLI invocation, shared across all catalog
   creators; caption/cache processing continues when it runs out. `transcription`

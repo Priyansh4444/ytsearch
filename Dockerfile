@@ -24,7 +24,7 @@ COPY --from=asr-builder /opt/ytsearch-asr /opt/ytsearch-asr
 RUN ln -s /opt/ytsearch-asr/bin/crispasr /usr/local/bin/crispasr \
     && ln -s /opt/ytsearch-asr/share /usr/local/share/ytsearch-asr \
     && ffmpeg -loglevel error -f lavfi -i anullsrc=r=16000:cl=mono -t 1 /tmp/silence.wav \
-    && crispasr -m /usr/local/share/ytsearch-asr/cohere-transcribe-2-nano-q8_0.gguf \
+    && crispasr -m /usr/local/share/ytsearch-asr/cohere-transcribe-2-nano-q5_k.gguf \
       -f /tmp/silence.wav -l en -ng -ojf -of /tmp/silence -t 1 >/dev/null 2>&1 \
     && grep -q '"transcription"' /tmp/silence.json \
     && rm /tmp/silence.*
