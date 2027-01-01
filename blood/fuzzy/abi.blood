@@ -1,0 +1,33 @@
+/// The C interface `youtube_raw_search` links. Outputs are written only on success.
+namespace ytsearch.fuzzy.abi
+
+@export("ytsearch_fuzzy_build")
+pub fn build(packed: [u8], mut out: [u8], mut nodes: u32) -> i32 {
+    ytsearch.fuzzy.build(packed, mut out, mut nodes).code()
+}
+
+@export("ytsearch_fuzzy_validate")
+pub fn validate(records: [u8], expected_terms: u64) -> i32 {
+    ytsearch.fuzzy.validate(records, expected_terms).code()
+}
+
+@export("ytsearch_fuzzy_candidates")
+pub fn candidates(
+    records: [u8],
+    query: [u8],
+    maximum_distance: u8,
+    maximum_per_distance: u64,
+    flags: u8,
+    mut terms: [u32],
+    mut distances: [u8],
+    mut exact: [u8],
+) -> i64 {
+    let how = ytsearch.fuzzy.Search {
+        maximum_distance: maximum_distance,
+        maximum_per_distance: maximum_per_distance,
+        prefix: (flags & 1u8) != 0u8,
+        search_text: (flags & 2u8) != 0u8,
+        search_title: (flags & 4u8) != 0u8,
+    }
+    ytsearch.fuzzy.candidates(records, query, how, mut terms, mut distances, mut exact)
+}

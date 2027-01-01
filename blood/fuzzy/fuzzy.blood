@@ -1,0 +1,452 @@
+/// The typo-tolerant term trie behind `fuzzy.bin`: building its node records,
+/// checking them when an index opens, and walking them for a query.
+///
+/// A record is 20 bytes: label u8, pad u8, child count u16, first child u32,
+/// term u32, text frequency u32, title frequency u32, all little-endian.
+/// Children of a node are contiguous and sorted by label; nodes are stored in
+/// breadth-first order, so a child always follows its parent.
+namespace ytsearch.fuzzy
+
+pub const NODE_BYTES: u64 = 20
+pub const NO_NODE: u32 = 4294967295u32
+pub const MAX_QUERY_BYTES: u64 = 64
+priv const ROW: u64 = 65
+// Deepest row a walk can reach: query length, two edits and one pruned level.
+priv const MAX_ROWS: u64 = 70
+priv const TITLE_FREQUENCY_WEIGHT: u64 = 6
+
+/// Why a build or an open refused its input. Rust maps each to its message.
+@derive(Copy, Eq)
+pub enum Fault {
+    Ok
+    TermsNotSorted
+    ChildrenNotSorted
+    TooManyNodes
+    TooManyChildren
+    BadInput
+    InvalidBoundary
+    ChildBeforeParent
+    ParentCountOverflow
+    ChildrenNotStrictlySorted
+    TerminalOutsideLexicon
+    DuplicateTerminal
+    NotATree
+    NodeOutOfBounds
+    ChildrenWithoutOffset
+    ChildRangeOverflow
+    ChildRangeBeyondIndex
+    OutputTooSmall
+}
+
+pub fn Fault.code(f: Fault) -> i32 {
+    match f {
+        .Ok => 0, .TermsNotSorted => 1, .ChildrenNotSorted => 2, .TooManyNodes => 3,
+        .TooManyChildren => 4, .BadInput => 5, .InvalidBoundary => 6, .ChildBeforeParent => 7,
+        .ParentCountOverflow => 8, .ChildrenNotStrictlySorted => 9, .TerminalOutsideLexicon => 10,
+        .DuplicateTerminal => 11, .NotATree => 12, .NodeOutOfBounds => 13,
+        .ChildrenWithoutOffset => 14, .ChildRangeOverflow => 15, .ChildRangeBeyondIndex => 16,
+        .OutputTooSmall => 17,
+    }
+}
+
+priv fn put_u16(mut out: [u8], at: u64, v: u64) {
+    out[at] = (v & 255).to_u8()
+    out[at + 1] = ((v >> 8) & 255).to_u8()
+}
+
+priv fn put_u32(mut out: [u8], at: u64, v: u32) {
+    out[at] = (v & 255u32).to_u8()
+    out[at + 1] = ((v >> 8) & 255u32).to_u8()
+    out[at + 2] = ((v >> 16) & 255u32).to_u8()
+    out[at + 3] = ((v >> 24) & 255u32).to_u8()
+}
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
+
+/// The packed terms Rust hands over: per term `id, text, title, len` as u32
+/// little-endian, then `len` bytes. Terms must be strictly sorted.
+///
+/// Writes the node records into `out` and their count into `nodes`. `out`
+/// needs room for one node per input byte plus the root.
+pub fn build(packed: [u8], mut out: [u8], mut nodes: u32) -> Fault {
+    let labels: Vec<u8> = [0u8]
+    let head: Vec<u32> = [NO_NODE]
+    let tail: Vec<u32> = [NO_NODE]
+    let sibling: Vec<u32> = [NO_NODE]
+    let counts: Vec<u64> = [0u64]
+    let term: Vec<u32> = [NO_NODE]
+    let text: Vec<u32> = [0u32]
+    let title: Vec<u32> = [0u32]
+
+    let at: u64 = 0
+    let previous_start: u64 = 0
+    let previous_len: u64 = 0
+    let first = true
+    while at < packed.len() {
+        if at + 16 > packed.len() { return .BadInput }
+        let id = u32_at(packed, at)
+        let text_frequency = u32_at(packed, at + 4)
+        let title_frequency = u32_at(packed, at + 8)
+        let len = u32_at(packed, at + 12).to_u64()
+        let start = at + 16
+        if start + len > packed.len() { return .BadInput }
+        if !first && !less(packed, previous_start, previous_len, start, len) { return .TermsNotSorted }
+        first = false
+
+        let node: u64 = 0
+        for i in start..start + len {
+            let label = packed[i]
+            let last = tail[node]
+            if last != NO_NODE && labels[last.to_u64()] == label {
+                node = last.to_u64()
+                continue
+            }
+            if last != NO_NODE && labels[last.to_u64()] >= label { return .ChildrenNotSorted }
+            let child = labels.len()
+            if child >= 4294967295u64 { return .TooManyNodes }
+            labels.push(label)
+            head.push(NO_NODE)
+            tail.push(NO_NODE)
+            sibling.push(NO_NODE)
+            counts.push(0u64)
+            term.push(NO_NODE)
+            text.push(0u32)
+            title.push(0u32)
+            let c = child.to_u32()
+            if last == NO_NODE { head[node] = c } else { sibling[last.to_u64()] = c }
+            tail[node] = c
+            counts[node] = counts[node] + 1
+            node = child
+        }
+        term[node] = id
+        text[node] = text_frequency
+        title[node] = title_frequency
+        previous_start = start
+        previous_len = len
+        at = start + len
+    }
+
+    let count = labels.len()
+    if count * NODE_BYTES > out.len() { return .OutputTooSmall }
+    let order: Vec<u32> = Vec.with_capacity(count)
+    let renumbered: Vec<u32> = Vec.filled(count, NO_NODE)
+    order.push(0u32)
+    renumbered[0] = 0u32
+    let cursor: u64 = 0
+    while cursor < order.len() {
+        let child = head[order[cursor].to_u64()]
+        loop (c: u32 = child) {
+            if c == NO_NODE { break }
+            renumbered[c.to_u64()] = order.len().to_u32()
+            order.push(c)
+            continue(sibling[c.to_u64()])
+        }
+        cursor = cursor + 1
+    }
+
+    for slot in 0..count {
+        let old = order[slot].to_u64()
+        if counts[old] > 65535 { return .TooManyChildren }
+        let base = slot * NODE_BYTES
+        out[base] = labels[old]
+        out[base + 1] = 0u8
+        put_u16(mut out, base + 2, counts[old])
+        let first_child = if head[old] == NO_NODE { NO_NODE } else { renumbered[head[old].to_u64()] }
+        put_u32(mut out, base + 4, first_child)
+        put_u32(mut out, base + 8, term[old])
+        put_u32(mut out, base + 12, text[old])
+        put_u32(mut out, base + 16, title[old])
+    }
+    nodes = count.to_u32()
+    .Ok
+}
+
+/// Byte order of two terms inside `packed`, as Rust compares `&str`.
+priv fn less(packed: [u8], a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    let n = if a_len < b_len { a_len } else { b_len }
+    for i in 0..n {
+        let x = packed[a + i]
+        let y = packed[b + i]
+        if x != y { return x < y }
+    }
+    a_len < b_len
+}
+
+@derive(Copy)
+priv struct Node {
+    label: u8
+    first_child: u32
+    child_count: u32
+    terminal: u32
+    text_frequency: u32
+    title_frequency: u32
+}
+
+priv fn node_at(records: [u8], count: u64, id: u32) -> Option<Node> {
+    if id.to_u64() >= count { return .None }
+    let base = id.to_u64() * NODE_BYTES
+    .Some(Node {
+        label: records[base],
+        child_count: std.bytes.load_u16_le(records, base + 2).to_u32(),
+        first_child: u32_at(records, base + 4),
+        terminal: u32_at(records, base + 8),
+        text_frequency: u32_at(records, base + 12),
+        title_frequency: u32_at(records, base + 16),
+    })
+}
+
+/// The child range `[first, end)` of `node`, checked against the index.
+priv fn children(count: u64, node: Node) -> Result<(u32, u32), Fault> {
+    if node.child_count == 0u32 { return .Ok((0u32, 0u32)) }
+    if node.first_child == NO_NODE { return .Err(.ChildrenWithoutOffset) }
+    let end = node.first_child.to_u64() + node.child_count.to_u64()
+    if end > 4294967295u64 { return .Err(.ChildRangeOverflow) }
+    if end > count { return .Err(.ChildRangeBeyondIndex) }
+    .Ok((node.first_child, end.to_u32()))
+}
+
+/// The checks `FuzzyIndex::open` makes on records it has just mapped.
+pub fn validate(records: [u8], expected_terms: u64) -> Fault {
+    if records.len() % NODE_BYTES != 0 { return .InvalidBoundary }
+    let count = records.len() / NODE_BYTES
+    if count == 0 { return .InvalidBoundary }
+    let parents: Vec<u8> = Vec.filled(count, 0u8)
+    let seen: Vec<bool> = Vec.filled(expected_terms, false)
+    for id in 0..count {
+        let node = node_at(records, count, id.to_u32()) ?? return .NodeOutOfBounds
+        let (first, end) = match children(count, node) { .Ok(r) => r, .Err(f) => return f }
+        let previous: u64 = 256
+        for c in first.to_u64()..end.to_u64() {
+            if c <= id { return .ChildBeforeParent }
+            if parents[c] == 255u8 { return .ParentCountOverflow }
+            parents[c] = parents[c] + 1u8
+            let label = records[c * NODE_BYTES].to_u64()
+            if previous != 256 && previous >= label { return .ChildrenNotStrictlySorted }
+            previous = label
+        }
+        if node.terminal != NO_NODE {
+            if node.terminal.to_u64() >= expected_terms { return .TerminalOutsideLexicon }
+            if seen[node.terminal.to_u64()] { return .DuplicateTerminal }
+            seen[node.terminal.to_u64()] = true
+        }
+    }
+    if parents[0] != 0u8 { return .NotATree }
+    for id in 1..count { if parents[id] != 1u8 { return .NotATree } }
+    for s in seen { if !s { return .NotATree } }
+    .Ok
+}
+
+/// What a candidate search looks for.
+@derive(Copy)
+pub struct Search {
+    maximum_distance: u8
+    maximum_per_distance: u64
+    prefix: bool
+    search_text: bool
+    search_title: bool
+}
+
+@derive(Copy)
+priv struct Ranked {
+    term: u32
+    distance: u8
+    exact: bool
+    frequency: u64
+}
+
+/// `Greater` when `a` ranks above `b`: exact first, then frequency, then the
+/// smaller term id.
+priv fn rank(a: Ranked, b: Ranked) -> Ordering {
+    if a.exact != b.exact { return if a.exact { .Greater } else { .Less } }
+    if a.frequency != b.frequency { return a.frequency.cmp(b.frequency) }
+    b.term.cmp(a.term)
+}
+
+priv struct Collector {
+    kept: Vec<Vec<Ranked>>
+    worst: Vec<u64>
+    maximum_distance: u8
+    maximum_per_distance: u64
+    search_text: bool
+    search_title: bool
+}
+
+priv fn Collector.insert(mut c: Collector, node: Node, distance: u8, exact: bool) {
+    if node.terminal == NO_NODE || distance > c.maximum_distance { return }
+    let text = if c.search_text { node.text_frequency.to_u64() } else { 0u64 }
+    let title = if c.search_title { node.title_frequency.to_u64() * TITLE_FREQUENCY_WEIGHT } else { 0u64 }
+    let value = Ranked { term: node.terminal, distance: distance, exact: exact, frequency: text + title }
+    let d = distance.to_u64()
+    if c.kept[d].len() < c.maximum_per_distance {
+        c.kept[d].push(value)
+        if c.kept[d].len() == c.maximum_per_distance { c.worst[d] = worst_of(c.kept[d]) }
+        return
+    }
+    let w = c.worst[d]
+    if rank(value, c.kept[d][w]) == .Greater {
+        c.kept[d][w] = value
+        c.worst[d] = worst_of(c.kept[d])
+    }
+}
+
+/// The index of the lowest-ranked value; ranks never tie, terms are unique.
+priv fn worst_of(values: [Ranked]) -> u64 {
+    let worst: u64 = 0
+    for i in 1..values.len() {
+        if rank(values[i], values[worst]) == .Less { worst = i }
+    }
+    worst
+}
+
+@derive(Copy)
+priv struct Query {
+    records: [u8]
+    count: u64
+    query: [u8]
+    maximum_distance: u8
+    prefix: bool
+}
+
+/// One trie level of the optimal-string-alignment table. Row `depth` of
+/// `rows` is this node's; the two before it are its parent's and grandparent's.
+///
+/// Only the band of columns within `maximum_distance` of the diagonal is
+/// computed, and every cell is capped at `maximum_distance + 1`. Capping keeps
+/// each value at or under the limit exact, and a cell outside the band is at
+/// least the cap, so results match the full table. The cells just outside the
+/// band are written as the cap because the next row reads them.
+priv fn walk(q: Query, id: u32, depth: u64, previous_label: u8, mut rows: Vec<u8>, mut c: Collector) -> Fault {
+    let node = node_at(q.records, q.count, id) ?? return .NodeOutOfBounds
+    if depth + 1 > MAX_ROWS { return .NodeOutOfBounds }
+    let n = q.query.len()
+    let max = q.maximum_distance.to_u64()
+    let cap = q.maximum_distance + 1u8
+    let row = depth * ROW
+    let up = row - ROW
+    let up2 = if depth >= 2 { row - 2 * ROW } else { 0u64 }
+    let first: u8 = if depth >= cap.to_u64() { cap } else { depth.to_u8() }
+    rows[row] = first
+    let row_minimum = first
+    let lo = if depth > max + 1 { depth - max } else { 1u64 }
+    let hi = if depth + max < n { depth + max } else { n }
+    if lo > 1 { rows[row + lo - 1] = cap }
+    let label = node.label
+    let column = lo
+    while column <= hi {
+        let s = rows[up + column - 1]
+        let substitution = if label != q.query[column - 1] { s + 1u8 } else { s }
+        let insertion = rows[row + column - 1] + 1u8
+        let deletion = rows[up + column] + 1u8
+        let distance = if substitution < insertion { substitution } else { insertion }
+        if deletion < distance { distance = deletion }
+        if depth > 1 && column > 1 && label == q.query[column - 2] && previous_label == q.query[column - 1] {
+            let t = rows[up2 + column - 2] + 1u8
+            if t < distance { distance = t }
+        }
+        if distance > cap { distance = cap }
+        rows[row + column] = distance
+        if distance < row_minimum { row_minimum = distance }
+        column = column + 1
+    }
+    if hi + 1 <= n { rows[row + hi + 1] = cap }
+
+    let distance = if n >= lo && n <= hi { rows[row + n] } else if n == 0 { first } else { cap }
+    if q.prefix && depth >= n && distance <= q.maximum_distance {
+        return collect_subtree(q, id, distance, depth == n, mut c)
+    }
+    if node.terminal != NO_NODE && distance <= q.maximum_distance {
+        c.insert(node, distance, depth == n && distance == 0u8)
+    }
+    if row_minimum > q.maximum_distance || (!q.prefix && depth >= n + max) {
+        return .Ok
+    }
+    let (start, end) = match children(q.count, node) { .Ok(r) => r, .Err(f) => return f }
+    for child in start.to_u64()..end.to_u64() {
+        let f = walk(q, child.to_u32(), depth + 1, label, mut rows, mut c)
+        if f != .Ok { return f }
+    }
+    .Ok
+}
+
+/// Every terminal under `root`. Children are contiguous, so the stack holds
+/// ranges; the order terminals arrive in does not change what is kept.
+priv fn collect_subtree(q: Query, root: u32, distance: u8, root_exact_length: bool, mut c: Collector) -> Fault {
+    let top = node_at(q.records, q.count, root) ?? return .NodeOutOfBounds
+    if top.terminal != NO_NODE { c.insert(top, distance, root_exact_length && distance == 0u8) }
+    let (s0, e0) = match children(q.count, top) { .Ok(r) => r, .Err(f) => return f }
+    let starts: Vec<u32> = [s0]
+    let ends: Vec<u32> = [e0]
+    while starts.len() > 0 {
+        let start = starts.pop() ?? 0u32
+        let end = ends.pop() ?? 0u32
+        for id in start.to_u64()..end.to_u64() {
+            let base = id * NODE_BYTES
+            let terminal = u32_at(q.records, base + 8)
+            let count = std.bytes.load_u16_le(q.records, base + 2)
+            if terminal != NO_NODE {
+                let node = node_at(q.records, q.count, id.to_u32()) ?? return .NodeOutOfBounds
+                c.insert(node, distance, false)
+            }
+            if count != 0u16 {
+                let node = node_at(q.records, q.count, id.to_u32()) ?? return .NodeOutOfBounds
+                let (s, e) = match children(q.count, node) { .Ok(r) => r, .Err(f) => return f }
+                starts.push(s)
+                ends.push(e)
+            }
+        }
+    }
+    .Ok
+}
+
+/// The candidates for `query`, best first within each distance, written to
+/// the three output columns. Returns how many, or a negative fault code.
+pub fn candidates(
+    records: [u8],
+    query: [u8],
+    how: Search,
+    mut terms: [u32],
+    mut distances: [u8],
+    mut exact: [u8],
+) -> i64 {
+    let maximum_distance = how.maximum_distance
+    let maximum_per_distance = how.maximum_per_distance
+    let prefix = how.prefix
+    if query.len() == 0 || query.len() > MAX_QUERY_BYTES || maximum_per_distance == 0 || maximum_distance > 2u8 {
+        return 0
+    }
+    let count = records.len() / NODE_BYTES
+    let kept: Vec<Vec<Ranked>> = []
+    for _ in 0..3 { kept.push(Vec.new<Ranked>()) }
+    let c = Collector {
+        kept: move kept,
+        worst: [0u64, 0u64, 0u64],
+        maximum_distance: maximum_distance,
+        maximum_per_distance: maximum_per_distance,
+        search_text: how.search_text,
+        search_title: how.search_title,
+    }
+    let cap = maximum_distance + 1u8
+    let rows: Vec<u8> = Vec.filled(MAX_ROWS * ROW, cap)
+    for i in 0..=query.len() { rows[i] = if i >= cap.to_u64() { cap } else { i.to_u8() } }
+    let q = Query { records: records, count: count, query: query, maximum_distance: maximum_distance, prefix: prefix }
+    let root = node_at(records, count, 0u32) ?? return -(Fault.NodeOutOfBounds.code().to_i64())
+    let (start, end) = match children(count, root) { .Ok(r) => r, .Err(f) => return -(f.code().to_i64()) }
+    for child in start.to_u64()..end.to_u64() {
+        let f = walk(q, child.to_u32(), 1, 0u8, mut rows, mut c)
+        if f != .Ok { return -(f.code().to_i64()) }
+    }
+    let written: u64 = 0
+    for d in 0..=maximum_distance.to_u64() {
+        c.kept[d].sort_by { a, b => rank(b, a) }
+        for v in c.kept[d] {
+            if written >= terms.len() || written >= distances.len() || written >= exact.len() {
+                return -(Fault.OutputTooSmall.code().to_i64())
+            }
+            terms[written] = v.term
+            distances[written] = v.distance
+            exact[written] = if v.exact { 1u8 } else { 0u8 }
+            written = written + 1
+        }
+    }
+    written.to_i64()
+}

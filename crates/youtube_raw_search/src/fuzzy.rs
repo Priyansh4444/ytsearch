@@ -1,17 +1,44 @@
+//! The typo-tolerant term trie (`fuzzy.bin`). Building, checking and walking
+//! its node records is done in Blood (`blood/fuzzy`); this module owns the file.
+
 use crate::{
     Error, Result,
     cache_io::ColdWriter,
-    format::{FUZZY_MAGIC, HEADER_BYTES, MappedFile, read_u16, read_u32, write_header},
+    format::{FUZZY_MAGIC, HEADER_BYTES, MappedFile, read_u32, write_header},
 };
 use std::{io::Write, path::Path};
 
 pub const FUZZY_FILE: &str = "fuzzy.bin";
 
 const NODE_BYTES: usize = 20;
-const NO_NODE: u32 = u32::MAX;
-const NO_TERM: u32 = u32::MAX;
 const MAX_QUERY_BYTES: usize = 64;
-const TITLE_FREQUENCY_WEIGHT: u64 = 6;
+
+unsafe extern "C" {
+    fn ytsearch_fuzzy_build(
+        packed: *const u8,
+        packed_len: usize,
+        out: *mut u8,
+        out_len: usize,
+        nodes: *mut u32,
+    ) -> i32;
+    fn ytsearch_fuzzy_validate(records: *const u8, records_len: usize, expected_terms: u64) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ytsearch_fuzzy_candidates(
+        records: *const u8,
+        records_len: usize,
+        query: *const u8,
+        query_len: usize,
+        maximum_distance: u8,
+        maximum_per_distance: u64,
+        flags: u8,
+        terms: *mut u32,
+        terms_len: usize,
+        distances: *mut u8,
+        distances_len: usize,
+        exact: *mut u8,
+        exact_len: usize,
+    ) -> i64;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FuzzyCandidate {
@@ -20,129 +47,89 @@ pub struct FuzzyCandidate {
     pub exact: bool,
 }
 
-#[derive(Default)]
-struct BuildNode {
-    label: u8,
-    children: Vec<(u8, usize)>,
-    terminal: Option<Terminal>,
-}
-
-#[derive(Clone, Copy)]
-struct Terminal {
-    term: u32,
-    text_frequency: u32,
-    title_frequency: u32,
-}
-
-#[derive(Clone, Copy)]
-struct Node {
-    label: u8,
-    first_child: u32,
-    child_count: u16,
-    terminal: u32,
-    text_frequency: u32,
-    title_frequency: u32,
-}
-
 pub struct FuzzyIndex {
     pub(crate) file: MappedFile,
-    nodes: usize,
+}
+
+/// The message for a fault code from `blood/fuzzy` (`Fault.code`).
+fn fault(code: i64) -> Error {
+    Error::Corrupt(
+        match code {
+            1 => "fuzzy terms must be strictly sorted",
+            2 => "fuzzy trie children are not sorted",
+            3 => "fuzzy trie exceeds u32 nodes",
+            4 => "fuzzy trie node exceeds u16 children",
+            5 => "fuzzy terms are malformed",
+            6 => "fuzzy index has an invalid node boundary",
+            7 => "fuzzy trie child does not follow its parent",
+            8 => "fuzzy parent count overflows",
+            9 => "fuzzy trie children are not strictly sorted",
+            10 => "fuzzy trie terminal is outside the lexicon",
+            11 => "fuzzy trie contains a duplicate terminal",
+            12 => "fuzzy trie is not a complete tree",
+            13 => "fuzzy trie node is out of bounds",
+            14 => "fuzzy node has children without an offset",
+            15 => "fuzzy child range overflows",
+            16 => "fuzzy child range extends beyond the index",
+            17 => "fuzzy output buffer is too small",
+            _ => "fuzzy trie failed",
+        }
+        .to_string(),
+    )
+}
+
+fn overflow() -> Error {
+    Error::Corrupt("fuzzy index length overflows".to_string())
 }
 
 pub fn write_index<'a, I>(path: &Path, terms: I) -> Result<()>
 where
     I: IntoIterator<Item = (u32, &'a str, u32, u32)>,
 {
-    let mut nodes = vec![BuildNode::default()];
-    let mut previous = None::<&str>;
+    let mut packed = Vec::new();
+    let mut term_bytes = 0_usize;
     for (term_id, term, text_frequency, title_frequency) in terms {
-        if previous.is_some_and(|value| value >= term) {
-            return Err(Error::Corrupt(
-                "fuzzy terms must be strictly sorted".to_string(),
-            ));
-        }
-        previous = Some(term);
-        let mut node_id = 0_usize;
-        for label in term.bytes() {
-            let child = nodes[node_id]
-                .children
-                .last()
-                .filter(|(candidate, _)| *candidate == label)
-                .map(|(_, child)| *child);
-            node_id = if let Some(child) = child {
-                child
-            } else {
-                if nodes[node_id]
-                    .children
-                    .last()
-                    .is_some_and(|(candidate, _)| *candidate >= label)
-                {
-                    return Err(Error::Corrupt(
-                        "fuzzy trie children are not sorted".to_string(),
-                    ));
-                }
-                let child = nodes.len();
-                nodes.push(BuildNode {
-                    label,
-                    ..BuildNode::default()
-                });
-                nodes[node_id].children.push((label, child));
-                child
-            };
-        }
-        nodes[node_id].terminal = Some(Terminal {
-            term: term_id,
-            text_frequency,
-            title_frequency,
-        });
+        let length = u32::try_from(term.len()).map_err(|_| fault(5))?;
+        packed.extend_from_slice(&term_id.to_le_bytes());
+        packed.extend_from_slice(&text_frequency.to_le_bytes());
+        packed.extend_from_slice(&title_frequency.to_le_bytes());
+        packed.extend_from_slice(&length.to_le_bytes());
+        packed.extend_from_slice(term.as_bytes());
+        term_bytes = term_bytes.checked_add(term.len()).ok_or_else(overflow)?;
     }
-
-    let mut order = Vec::with_capacity(nodes.len());
-    let mut old_to_new = vec![NO_NODE; nodes.len()];
-    order.push(0_usize);
-    old_to_new[0] = 0;
-    let mut cursor = 0_usize;
-    while cursor < order.len() {
-        let old_id = order[cursor];
-        for (_, child) in &nodes[old_id].children {
-            let new_id = u32::try_from(order.len())
-                .map_err(|_| Error::Corrupt("fuzzy trie exceeds u32 nodes".to_string()))?;
-            old_to_new[*child] = new_id;
-            order.push(*child);
-        }
-        cursor += 1;
+    // One node per term byte is the most a trie can need, plus the root.
+    let capacity = term_bytes
+        .checked_add(1)
+        .and_then(|nodes| nodes.checked_mul(NODE_BYTES))
+        .ok_or_else(overflow)?;
+    let mut records = vec![0_u8; capacity];
+    let mut node_count = 0_u32;
+    // SAFETY: both buffers are valid for their lengths, `records` and
+    // `node_count` are exclusive, and the callee keeps no pointer. A trap
+    // inside Blood returns a nonzero code.
+    let code = unsafe {
+        ytsearch_fuzzy_build(
+            packed.as_ptr(),
+            packed.len(),
+            records.as_mut_ptr(),
+            records.len(),
+            &raw mut node_count,
+        )
+    };
+    if code != 0 {
+        return Err(fault(i64::from(code)));
     }
+    let used = usize::try_from(node_count)
+        .ok()
+        .and_then(|nodes| nodes.checked_mul(NODE_BYTES))
+        .ok_or_else(overflow)?;
+    records.truncate(used);
 
-    let node_count = u32::try_from(order.len())
-        .map_err(|_| Error::Corrupt("fuzzy trie exceeds u32 nodes".to_string()))?;
     let mut output = ColdWriter::create(&path.join(FUZZY_FILE))?;
     let mut header = Vec::with_capacity(HEADER_BYTES);
     write_header(&mut header, FUZZY_MAGIC, node_count);
     output.write_all(&header)?;
-    for old_id in order {
-        let node = &nodes[old_id];
-        let child_count = u16::try_from(node.children.len())
-            .map_err(|_| Error::Corrupt("fuzzy trie node exceeds u16 children".to_string()))?;
-        let first_child = node
-            .children
-            .first()
-            .map_or(NO_NODE, |(_, child)| old_to_new[*child]);
-        let terminal = node.terminal;
-        output.write_all(&[node.label, 0])?;
-        output.write_all(&child_count.to_le_bytes())?;
-        output.write_all(&first_child.to_le_bytes())?;
-        output.write_all(&terminal.map_or(NO_TERM, |value| value.term).to_le_bytes())?;
-        output.write_all(
-            &terminal
-                .map_or(0, |value| value.text_frequency)
-                .to_le_bytes(),
-        )?;
-        output.write_all(
-            &terminal
-                .map_or(0, |value| value.title_frequency)
-                .to_le_bytes(),
-        )?;
-    }
+    output.write_all(&records)?;
     output.finish()?;
     Ok(())
 }
@@ -150,66 +137,27 @@ where
 impl FuzzyIndex {
     pub fn open(path: &Path, expected_terms: usize) -> Result<Self> {
         let file = MappedFile::open(&path.join(FUZZY_FILE), FUZZY_MAGIC)?;
-        let nodes = read_u32(file.bytes(), 8)? as usize;
-        let records_bytes = nodes
-            .checked_mul(NODE_BYTES)
-            .ok_or_else(|| Error::Corrupt("fuzzy index length overflows".to_string()))?;
+        let nodes = usize::try_from(read_u32(file.bytes(), 8)?).map_err(|_| overflow())?;
+        let records_bytes = nodes.checked_mul(NODE_BYTES).ok_or_else(overflow)?;
         let expected_bytes = HEADER_BYTES
             .checked_add(records_bytes)
             .ok_or_else(|| Error::Corrupt("fuzzy index boundary overflows".to_string()))?;
         if nodes == 0 || expected_bytes != file.bytes().len() {
-            return Err(Error::Corrupt(
-                "fuzzy index has an invalid node boundary".to_string(),
-            ));
+            return Err(fault(6));
         }
-        let index = Self { file, nodes };
-        let mut parent_counts = vec![0_u8; nodes];
-        let mut terminal_seen = vec![false; expected_terms];
-        for node_id in 0..nodes {
-            let node = index.node(node_id as u32)?;
-            let children = index.children(node)?;
-            let mut previous = None;
-            for child_id in children {
-                if child_id as usize <= node_id {
-                    return Err(Error::Corrupt(
-                        "fuzzy trie child does not follow its parent".to_string(),
-                    ));
-                }
-                parent_counts[child_id as usize] = parent_counts[child_id as usize]
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Corrupt("fuzzy parent count overflows".to_string()))?;
-                let label = index.node(child_id)?.label;
-                if previous.is_some_and(|value| value >= label) {
-                    return Err(Error::Corrupt(
-                        "fuzzy trie children are not strictly sorted".to_string(),
-                    ));
-                }
-                previous = Some(label);
-            }
-            if node.terminal != NO_TERM && node.terminal as usize >= expected_terms {
-                return Err(Error::Corrupt(
-                    "fuzzy trie terminal is outside the lexicon".to_string(),
-                ));
-            }
-            if node.terminal != NO_TERM {
-                let seen = &mut terminal_seen[node.terminal as usize];
-                if *seen {
-                    return Err(Error::Corrupt(
-                        "fuzzy trie contains a duplicate terminal".to_string(),
-                    ));
-                }
-                *seen = true;
-            }
-        }
-        if parent_counts[0] != 0
-            || parent_counts.iter().skip(1).any(|parents| *parents != 1)
-            || terminal_seen.iter().any(|seen| !seen)
-        {
-            return Err(Error::Corrupt(
-                "fuzzy trie is not a complete tree".to_string(),
-            ));
+        let index = Self { file };
+        let records = index.records();
+        let expected = u64::try_from(expected_terms).map_err(|_| overflow())?;
+        // SAFETY: `records` is readable for its length and not kept.
+        let code = unsafe { ytsearch_fuzzy_validate(records.as_ptr(), records.len(), expected) };
+        if code != 0 {
+            return Err(fault(i64::from(code)));
         }
         Ok(index)
+    }
+
+    fn records(&self) -> &[u8] {
+        self.file.bytes().get(HEADER_BYTES..).unwrap_or_default()
     }
 
     pub fn candidates(
@@ -221,7 +169,6 @@ impl FuzzyIndex {
         search_text: bool,
         search_title: bool,
     ) -> Result<Vec<FuzzyCandidate>> {
-        let query = query.as_bytes();
         if query.is_empty()
             || query.len() > MAX_QUERY_BYTES
             || maximum_per_distance == 0
@@ -229,238 +176,48 @@ impl FuzzyIndex {
         {
             return Ok(Vec::new());
         }
-        let mut initial = [0_u8; MAX_QUERY_BYTES + 1];
-        for (index, value) in initial.iter_mut().enumerate().take(query.len() + 1) {
-            *value = index as u8;
-        }
-        let mut collector = CandidateCollector::new(
-            maximum_distance,
-            maximum_per_distance,
-            search_text,
-            search_title,
-        );
-        for child in self.children(self.node(0)?)? {
-            self.walk(
-                child,
-                1,
-                0,
-                query,
+        let room = maximum_per_distance
+            .checked_mul(usize::from(maximum_distance) + 1)
+            .ok_or_else(overflow)?;
+        let per = u64::try_from(maximum_per_distance).map_err(|_| overflow())?;
+        let flags = u8::from(prefix) | (u8::from(search_text) << 1) | (u8::from(search_title) << 2);
+        let mut terms = vec![0_u32; room];
+        let mut distances = vec![0_u8; room];
+        let mut exact = vec![0_u8; room];
+        let records = self.records();
+        // SAFETY: every buffer is valid for its length, the output columns are
+        // exclusive and disjoint, and the callee keeps no pointer. A trap
+        // inside Blood returns a negative count.
+        let written = unsafe {
+            ytsearch_fuzzy_candidates(
+                records.as_ptr(),
+                records.len(),
+                query.as_ptr(),
+                query.len(),
                 maximum_distance,
-                prefix,
-                &initial,
-                &initial,
-                &mut collector,
-            )?;
-        }
-        Ok(collector.finish())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        &self,
-        node_id: u32,
-        depth: usize,
-        previous_label: u8,
-        query: &[u8],
-        maximum_distance: u8,
-        prefix: bool,
-        previous_previous_row: &[u8; MAX_QUERY_BYTES + 1],
-        previous_row: &[u8; MAX_QUERY_BYTES + 1],
-        collector: &mut CandidateCollector,
-    ) -> Result<()> {
-        let node = self.node(node_id)?;
-        let mut current = [u8::MAX; MAX_QUERY_BYTES + 1];
-        current[0] = depth.min(u8::MAX as usize) as u8;
-        let mut row_minimum = current[0];
-        for column in 1..=query.len() {
-            let substitution =
-                previous_row[column - 1].saturating_add(u8::from(node.label != query[column - 1]));
-            let insertion = current[column - 1].saturating_add(1);
-            let deletion = previous_row[column].saturating_add(1);
-            let mut distance = substitution.min(insertion).min(deletion);
-            if depth > 1
-                && column > 1
-                && node.label == query[column - 2]
-                && previous_label == query[column - 1]
-            {
-                distance = distance.min(previous_previous_row[column - 2].saturating_add(1));
-            }
-            current[column] = distance;
-            row_minimum = row_minimum.min(distance);
-        }
-
-        let distance = current[query.len()];
-        if prefix && depth >= query.len() && distance <= maximum_distance {
-            self.collect_subtree(node_id, distance, depth == query.len(), collector)?;
-            return Ok(());
-        }
-        if node.terminal != NO_TERM && distance <= maximum_distance {
-            collector.insert(node, distance, depth == query.len() && distance == 0);
-        }
-        if row_minimum > maximum_distance
-            || (!prefix && depth >= query.len().saturating_add(maximum_distance as usize))
-        {
-            return Ok(());
-        }
-        for child in self.children(node)? {
-            self.walk(
-                child,
-                depth + 1,
-                node.label,
-                query,
-                maximum_distance,
-                prefix,
-                previous_row,
-                &current,
-                collector,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn collect_subtree(
-        &self,
-        root: u32,
-        distance: u8,
-        root_is_exact_length: bool,
-        collector: &mut CandidateCollector,
-    ) -> Result<()> {
-        let mut pending = vec![(root, root_is_exact_length)];
-        while let Some((node_id, exact_length)) = pending.pop() {
-            let node = self.node(node_id)?;
-            if node.terminal != NO_TERM {
-                collector.insert(node, distance, exact_length && distance == 0);
-            }
-            pending.extend(self.children(node)?.map(|child| (child, false)));
-        }
-        Ok(())
-    }
-
-    fn node(&self, id: u32) -> Result<Node> {
-        if id as usize >= self.nodes {
-            return Err(Error::Corrupt(
-                "fuzzy trie node is out of bounds".to_string(),
-            ));
-        }
-        let offset = HEADER_BYTES + id as usize * NODE_BYTES;
-        Ok(Node {
-            label: *self
-                .file
-                .bytes()
-                .get(offset)
-                .ok_or_else(|| Error::Corrupt("fuzzy node is truncated".to_string()))?,
-            child_count: read_u16(self.file.bytes(), offset + 2)?,
-            first_child: read_u32(self.file.bytes(), offset + 4)?,
-            terminal: read_u32(self.file.bytes(), offset + 8)?,
-            text_frequency: read_u32(self.file.bytes(), offset + 12)?,
-            title_frequency: read_u32(self.file.bytes(), offset + 16)?,
-        })
-    }
-
-    fn children(&self, node: Node) -> Result<std::ops::Range<u32>> {
-        if node.child_count == 0 {
-            return Ok(0..0);
-        }
-        if node.first_child == NO_NODE {
-            return Err(Error::Corrupt(
-                "fuzzy node has children without an offset".to_string(),
-            ));
-        }
-        let end = node
-            .first_child
-            .checked_add(u32::from(node.child_count))
-            .ok_or_else(|| Error::Corrupt("fuzzy child range overflows".to_string()))?;
-        if end as usize > self.nodes {
-            return Err(Error::Corrupt(
-                "fuzzy child range extends beyond the index".to_string(),
-            ));
-        }
-        Ok(node.first_child..end)
-    }
-}
-
-struct RankedCandidate {
-    candidate: FuzzyCandidate,
-    frequency: u64,
-}
-
-struct CandidateCollector {
-    by_distance: [Vec<RankedCandidate>; 3],
-    maximum_distance: u8,
-    maximum_per_distance: usize,
-    search_text: bool,
-    search_title: bool,
-}
-
-impl CandidateCollector {
-    fn new(
-        maximum_distance: u8,
-        maximum_per_distance: usize,
-        search_text: bool,
-        search_title: bool,
-    ) -> Self {
-        Self {
-            by_distance: std::array::from_fn(|_| Vec::with_capacity(maximum_per_distance)),
-            maximum_distance,
-            maximum_per_distance,
-            search_text,
-            search_title,
-        }
-    }
-
-    fn insert(&mut self, node: Node, distance: u8, exact: bool) {
-        if node.terminal == NO_TERM || distance > self.maximum_distance {
-            return;
-        }
-        let frequency = u64::from(node.text_frequency) * u64::from(self.search_text)
-            + u64::from(node.title_frequency)
-                * u64::from(self.search_title)
-                * TITLE_FREQUENCY_WEIGHT;
-        let value = RankedCandidate {
-            candidate: FuzzyCandidate {
-                term: node.terminal,
+                per,
+                flags,
+                terms.as_mut_ptr(),
+                terms.len(),
+                distances.as_mut_ptr(),
+                distances.len(),
+                exact.as_mut_ptr(),
+                exact.len(),
+            )
+        };
+        let count = usize::try_from(written).map_err(|_| fault(written.saturating_neg()))?;
+        Ok(terms
+            .into_iter()
+            .zip(distances)
+            .zip(exact)
+            .take(count)
+            .map(|((term, distance), exact)| FuzzyCandidate {
+                term,
                 distance,
-                exact,
-            },
-            frequency,
-        };
-        let values = &mut self.by_distance[distance as usize];
-        if values.len() < self.maximum_per_distance {
-            values.push(value);
-            return;
-        }
-        let Some((worst_index, worst)) = values
-            .iter()
-            .enumerate()
-            .min_by(|(_, left), (_, right)| compare_ranked(left, right))
-        else {
-            return;
-        };
-        if compare_ranked(&value, worst).is_gt() {
-            values[worst_index] = value;
-        }
+                exact: exact != 0,
+            })
+            .collect())
     }
-
-    fn finish(mut self) -> Vec<FuzzyCandidate> {
-        let mut output = Vec::new();
-        for distance in 0..=self.maximum_distance as usize {
-            self.by_distance[distance].sort_unstable_by(|left, right| compare_ranked(right, left));
-            output.extend(
-                self.by_distance[distance]
-                    .drain(..)
-                    .map(|value| value.candidate),
-            );
-        }
-        output
-    }
-}
-
-fn compare_ranked(left: &RankedCandidate, right: &RankedCandidate) -> std::cmp::Ordering {
-    left.candidate
-        .exact
-        .cmp(&right.candidate.exact)
-        .then_with(|| left.frequency.cmp(&right.frequency))
-        .then_with(|| right.candidate.term.cmp(&left.candidate.term))
 }
 
 #[cfg(test)]
