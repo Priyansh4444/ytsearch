@@ -1,9 +1,13 @@
+use super::pair_list::{self, PairList};
 use super::*;
 
 const BIGRAM_MAGIC: &[u8; 8] = b"RAWBIG01";
 const LEGACY_BIGRAM_VERSION: u32 = 1;
 const LEGACY_BIGRAM_HEADER_BYTES: usize = 40;
-const BIGRAM_VERSION: u32 = 2;
+/// Schemas 7 to 10: a distance and an end position per posting, as varints.
+const VARINT_BIGRAM_VERSION: u32 = 2;
+/// Schema 11: `pair_list` lists. Everything else is as in version 2.
+const BIGRAM_VERSION: u32 = 3;
 const BIGRAM_HEADER_BYTES: usize = 48;
 const BIGRAM_ENTRY_BYTES: usize = 24;
 pub(super) const TEXT_BIGRAM_FILE: &str = "bigrams.text.bin";
@@ -52,6 +56,15 @@ struct BigramEntry {
 
 const _: () = assert!(std::mem::size_of::<BigramEntry>() == BIGRAM_ENTRY_BYTES);
 
+impl BigramEntry {
+    /// A posting takes at least two varints, or a bit of a pair list.
+    fn can_hold_its_postings(&self, version: u32) -> bool {
+        let fewest_bits = if version == BIGRAM_VERSION { 1 } else { 16 };
+        u64::from(self.count).saturating_mul(fewest_bits)
+            <= u64::from(self.length).saturating_mul(8)
+    }
+}
+
 pub(super) struct BigramIndex {
     file: MappedFile,
     count: usize,
@@ -59,7 +72,7 @@ pub(super) struct BigramIndex {
     table_start: usize,
     coverage_start: usize,
     coverage_count: usize,
-    coverage_authoritative: bool,
+    version: u32,
     universe: u32,
 }
 
@@ -75,7 +88,7 @@ impl BigramIndex {
         let version = read_u32(bytes, 8)?;
         let postings_start = match version {
             LEGACY_BIGRAM_VERSION => LEGACY_BIGRAM_HEADER_BYTES,
-            BIGRAM_VERSION => BIGRAM_HEADER_BYTES,
+            VARINT_BIGRAM_VERSION | BIGRAM_VERSION => BIGRAM_HEADER_BYTES,
             _ => {
                 return Err(Error::Corrupt(format!(
                     "unsupported bigram index version {version}"
@@ -91,12 +104,12 @@ impl BigramIndex {
         let table_bytes = count
             .checked_mul(BIGRAM_ENTRY_BYTES)
             .ok_or_else(|| Error::Corrupt("bigram entry table length overflows".to_string()))?;
-        let coverage_count = if version == BIGRAM_VERSION {
-            read_u32(bytes, 40)? as usize
-        } else {
+        let coverage_count = if version == LEGACY_BIGRAM_VERSION {
             0
+        } else {
+            read_u32(bytes, 40)? as usize
         };
-        if version == BIGRAM_VERSION && read_u32(bytes, 44)? != 0 {
+        if version != LEGACY_BIGRAM_VERSION && read_u32(bytes, 44)? != 0 {
             return Err(Error::Corrupt(
                 "bigram reserved header bytes must be zero".to_string(),
             ));
@@ -156,7 +169,7 @@ impl BigramIndex {
                     "a bigram entry must contain at least one posting".to_string(),
                 ));
             }
-            if u64::from(entry.count).saturating_mul(2) > u64::from(entry.length) {
+            if !entry.can_hold_its_postings(version) {
                 return Err(Error::Corrupt(
                     "bigram posting count cannot fit in its byte range".to_string(),
                 ));
@@ -198,19 +211,54 @@ impl BigramIndex {
             table_start,
             coverage_start,
             coverage_count,
-            coverage_authoritative: version == BIGRAM_VERSION,
+            version,
             universe,
         })
     }
 
     #[cfg(test)]
     pub(super) fn lookup(&self, key: BigramKey) -> Result<Vec<BigramPosting>> {
+        self.find(key)?
+            .map_or_else(|| Ok(Vec::new()), |entry| self.postings(entry))
+    }
+
+    /// Fails at the first pair, posting or covered term that two indexes, of
+    /// any versions, do not share.
+    pub(super) fn same_facts(&self, other: &Self) -> Result<()> {
+        let differ = |what: String| Err(Error::Corrupt(format!("bigram indexes differ in {what}")));
+        if (self.count, self.universe) != (other.count, other.universe)
+            || !self.has_same_coverage(other)
+        {
+            return differ("their headers".to_string());
+        }
+        for index in 0..self.count {
+            let left = read_entry(self.file.bytes(), self.table_start, index)?;
+            let right = read_entry(other.file.bytes(), other.table_start, index)?;
+            let (postings, others) = (self.postings(left)?, other.postings(right)?);
+            if left.key != right.key || postings != others {
+                return differ(format!("pair {index}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every posting of a pair, with every check on them.
+    fn postings(&self, entry: BigramEntry) -> Result<Vec<BigramPosting>> {
+        if self.version == BIGRAM_VERSION {
+            return self.pair_list(entry)?.postings();
+        }
         let mut postings = Vec::new();
-        let _ = self.decode(key, |posting| {
-            postings.push(posting);
-            Ok(())
-        })?;
+        self.decode_varints(entry, |posting| postings.push(posting))?;
         Ok(postings)
+    }
+
+    fn pair_list(&self, entry: BigramEntry) -> Result<PairList<'_>> {
+        PairList::new(self.encoded(entry)?, entry.count, self.universe)
+    }
+
+    /// Whether a pair without an entry is known to be adjacent nowhere.
+    const fn coverage_authoritative(&self) -> bool {
+        self.version != LEGACY_BIGRAM_VERSION
     }
 
     pub(super) const fn universe(&self) -> u32 {
@@ -222,7 +270,7 @@ impl BigramIndex {
     }
 
     pub(super) fn has_same_coverage(&self, other: &Self) -> bool {
-        self.coverage_authoritative == other.coverage_authoritative
+        self.coverage_authoritative() == other.coverage_authoritative()
             && self.coverage_count == other.coverage_count
             && self.file.bytes()[self.coverage_start..self.coverage_start + self.coverage_count * 4]
                 == other.file.bytes()
@@ -262,7 +310,7 @@ impl BigramIndex {
                     "bigram key term is outside the lexicon".to_string(),
                 ));
             }
-            if self.coverage_authoritative && !self.covers(entry.key)? {
+            if self.coverage_authoritative() && !self.covers(entry.key)? {
                 return Err(Error::Corrupt(
                     "bigram key uses a term outside authoritative coverage".to_string(),
                 ));
@@ -305,8 +353,16 @@ impl BigramIndex {
         postings.try_reserve(targets.len()).map_err(|_| {
             Error::InvalidInput("bigram target count exceeds memory limits".to_string())
         })?;
+        let Some(entry) = self.find(key)? else {
+            return Ok(false);
+        };
+        if self.version == BIGRAM_VERSION {
+            self.pair_list(entry)?
+                .find(targets, |posting| postings.push(posting))?;
+            return Ok(true);
+        }
         let mut target_index = 0_usize;
-        self.decode(key, |posting| {
+        self.decode_varints(entry, |posting| {
             while targets
                 .get(target_index)
                 .is_some_and(|target| *target < posting.document)
@@ -317,19 +373,12 @@ impl BigramIndex {
                 postings.push(posting);
                 target_index += 1;
             }
-            Ok(())
-        })
+        })?;
+        Ok(true)
     }
 
-    fn decode(
-        &self,
-        key: BigramKey,
-        mut visit: impl FnMut(BigramPosting) -> Result<()>,
-    ) -> Result<bool> {
-        let Some(entry) = self.find(key)? else {
-            return Ok(false);
-        };
-        let count = entry.count as usize;
+    /// The bytes of a pair's postings.
+    fn encoded(&self, entry: BigramEntry) -> Result<&[u8]> {
         let relative_end = entry
             .offset
             .checked_add(u64::from(entry.length))
@@ -346,13 +395,22 @@ impl BigramIndex {
                     Error::Corrupt("bigram posting boundary exceeds usize".to_string())
                 })?)
                 .ok_or_else(|| Error::Corrupt("bigram posting end overflows".to_string()))?;
-        let encoded =
-            self.file.bytes().get(start..end).ok_or_else(|| {
-                Error::Corrupt("bigram posting range is out of bounds".to_string())
-            })?;
+        self.file
+            .bytes()
+            .get(start..end)
+            .ok_or_else(|| Error::Corrupt("bigram posting range is out of bounds".to_string()))
+    }
+
+    /// Reads a list of version 1 or 2.
+    fn decode_varints(
+        &self,
+        entry: BigramEntry,
+        mut visit: impl FnMut(BigramPosting),
+    ) -> Result<()> {
+        let encoded = self.encoded(entry)?;
         let mut cursor = 0_usize;
         let mut previous_document = 0_u32;
-        for index in 0..count {
+        for index in 0..entry.count {
             let delta = read_varint(encoded, &mut cursor, encoded.len())?;
             if index > 0 && delta == 0 {
                 return Err(Error::Corrupt(
@@ -376,7 +434,7 @@ impl BigramIndex {
             visit(BigramPosting {
                 document,
                 earliest_end_offset,
-            })?;
+            });
             previous_document = document;
         }
         if cursor != encoded.len() {
@@ -384,7 +442,7 @@ impl BigramIndex {
                 "bigram posting count does not consume its byte range".to_string(),
             ));
         }
-        Ok(true)
+        Ok(())
     }
 
     fn find(&self, key: BigramKey) -> Result<Option<BigramEntry>> {
@@ -410,7 +468,6 @@ pub(super) struct BigramIndexWriter {
     covered_terms: Vec<u32>,
     metadata: Vec<BigramEntry>,
     previous_key: Option<u64>,
-    encoded: Vec<u8>,
 }
 
 impl BigramIndexWriter {
@@ -446,33 +503,10 @@ impl BigramIndexWriter {
             covered_terms: covered_terms.to_vec(),
             metadata: Vec::new(),
             previous_key: None,
-            encoded: Vec::with_capacity(10),
         })
     }
 
     pub(super) fn append(&mut self, key: BigramKey, postings: &[BigramPosting]) -> Result<()> {
-        if !self.append_iter(key, postings.iter().copied().map(Ok))? {
-            return Err(Error::InvalidInput(
-                "a bigram entry must contain at least one posting".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Appends one posting list without requiring it to be materialized.
-    ///
-    /// Empty iterators are ignored so a caller can make one bounded pass per
-    /// field over an interleaved spool shard. Non-empty iterators retain the
-    /// same ordering and universe contract as [`Self::append`].
-    pub(super) fn append_iter(
-        &mut self,
-        key: BigramKey,
-        postings: impl IntoIterator<Item = Result<BigramPosting>>,
-    ) -> Result<bool> {
-        let mut postings = postings.into_iter();
-        let Some(first) = postings.next().transpose()? else {
-            return Ok(false);
-        };
         if self
             .previous_key
             .is_some_and(|previous| key.encoded() <= previous)
@@ -481,6 +515,17 @@ impl BigramIndexWriter {
                 "bigram keys must be strictly increasing".to_string(),
             ));
         }
+        let ascends = postings.is_sorted_by(|left, right| left.document < right.document)
+            && postings
+                .iter()
+                .all(|posting| posting.document < self.universe && posting.earliest_end_offset > 0);
+        if !ascends {
+            return Err(Error::InvalidInput(
+                "bigram postings require in-universe increasing identifiers and positive offsets"
+                    .to_string(),
+            ));
+        }
+        let encoded = pair_list::encode(postings, self.universe)?;
         let offset = self
             .output
             .position()
@@ -488,49 +533,19 @@ impl BigramIndexWriter {
             .ok_or_else(|| {
                 Error::Corrupt("bigram output position precedes its postings".to_string())
             })?;
-        let mut previous_document = 0_u32;
-        let mut count = 0_u32;
-        for posting in std::iter::once(Ok(first)).chain(postings) {
-            let posting = posting?;
-            let index = count;
-            if (index > 0 && posting.document <= previous_document)
-                || posting.document >= self.universe
-                || posting.earliest_end_offset == 0
-            {
-                return Err(Error::InvalidInput(
-                    "bigram postings require in-universe increasing identifiers and positive offsets"
-                    .to_string(),
-                ));
-            }
-            let delta = if index == 0 {
-                posting.document
-            } else {
-                posting.document - previous_document
-            };
-            self.encoded.clear();
-            write_varint(delta, &mut self.encoded);
-            write_varint(posting.earliest_end_offset, &mut self.encoded);
-            self.output.write_all(&self.encoded)?;
-            previous_document = posting.document;
-            count = count.checked_add(1).ok_or_else(|| {
-                Error::InvalidInput("one bigram has more than 4 billion documents".to_string())
-            })?;
-        }
-        let length = self
-            .output
-            .position()
-            .checked_sub(BIGRAM_HEADER_BYTES as u64 + offset)
-            .ok_or_else(|| Error::Corrupt("bigram output length underflows".to_string()))?;
+        self.output.write_all(&encoded)?;
         self.metadata.push(BigramEntry {
             key,
             offset,
-            length: u32::try_from(length).map_err(|_| {
+            length: u32::try_from(encoded.len()).map_err(|_| {
                 Error::InvalidInput("one bigram posting list exceeds 4 GiB".to_string())
             })?,
-            count,
+            count: u32::try_from(postings.len()).map_err(|_| {
+                Error::InvalidInput("one bigram has more than 4 billion documents".to_string())
+            })?,
         });
         self.previous_key = Some(key.encoded());
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn finish(mut self) -> Result<()> {
@@ -619,7 +634,6 @@ mod tests {
         assert_eq!(writer.output.position(), BIGRAM_HEADER_BYTES as u64);
         writer.append(BigramKey::new(1, 2), &FIRST).unwrap();
         writer.append(BigramKey::new(2, 3), &SECOND).unwrap();
-        assert_eq!(writer.output.position(), BIGRAM_HEADER_BYTES as u64 + 10);
         writer.finish().unwrap();
         (directory, path)
     }
@@ -633,8 +647,7 @@ mod tests {
         let (_directory, path) = fixture();
         let encoded = fs::read(&path).unwrap();
         assert_eq!(read_u32(&encoded, 12).unwrap(), 2);
-        let table_start = BIGRAM_HEADER_BYTES as u64 + 10;
-        assert_eq!(read_u64(&encoded, 16).unwrap(), table_start);
+        let table_start = fixture_table_start(&path);
         assert_eq!(
             read_u64(&encoded, 24).unwrap(),
             table_start + 2 * BIGRAM_ENTRY_BYTES as u64 + 3 * 4
@@ -669,6 +682,121 @@ mod tests {
         );
         assert!(index.validate_term_universe(4).is_ok());
         assert!(index.validate_term_universe(3).is_err());
+    }
+
+    fn four(number: usize) -> [u8; 4] {
+        u32::try_from(number).expect("u32").to_le_bytes()
+    }
+
+    fn eight(number: usize) -> [u8; 8] {
+        u64::try_from(number).expect("u64").to_le_bytes()
+    }
+
+    /// Version 2, as the builders of schemas 7 to 10 wrote it.
+    fn write_varint_index(path: &Path, covered: &[u32], entries: &[(BigramKey, &[BigramPosting])]) {
+        let (mut postings, mut table) = (Vec::new(), Vec::new());
+        for (key, list) in entries {
+            let start = postings.len();
+            let mut previous = 0;
+            for posting in *list {
+                write_varint(posting.document.abs_diff(previous), &mut postings);
+                write_varint(posting.earliest_end_offset, &mut postings);
+                previous = posting.document;
+            }
+            table.extend(key.encoded().to_le_bytes());
+            table.extend(eight(start));
+            table.extend(four(postings.len().abs_diff(start)));
+            table.extend(four(list.len()));
+        }
+        for term in covered {
+            table.extend(term.to_le_bytes());
+        }
+        let table_start = postings.len().saturating_add(BIGRAM_HEADER_BYTES);
+        let mut file = BIGRAM_MAGIC.to_vec();
+        file.extend(four(2));
+        file.extend(four(entries.len()));
+        file.extend(eight(table_start));
+        file.extend(eight(table_start.saturating_add(table.len())));
+        file.extend(eight(1_000));
+        file.extend(four(covered.len()));
+        file.extend(four(0));
+        file.extend(postings);
+        file.extend(table);
+        fs::write(path, file).unwrap();
+    }
+
+    #[test]
+    fn version_two_answers_as_version_three_and_differences_are_found() {
+        let (directory, path) = fixture();
+        let current = BigramIndex::open(&path).unwrap();
+        let (first, second) = (BigramKey::new(1, 2), BigramKey::new(2, 3));
+        let older = |name: &str, covered: &[u32], entries: &[(BigramKey, &[BigramPosting])]| {
+            let path = directory.path().join(name);
+            write_varint_index(&path, covered, entries);
+            BigramIndex::open(&path).unwrap()
+        };
+        let same = older("same", &[1, 2, 3], &[(first, &FIRST), (second, &SECOND)]);
+        same.same_facts(&current).unwrap();
+        assert!(same.covers(first).unwrap());
+        for targets in [&[0, 300][..], &[7], &[1, 2, 299, 301], &[999], &[]] {
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            assert!(same.lookup_targets_into(first, targets, &mut left).unwrap());
+            assert!(
+                current
+                    .lookup_targets_into(first, targets, &mut right)
+                    .unwrap()
+            );
+            assert_eq!(left, right, "{targets:?}");
+        }
+
+        let mut end = FIRST;
+        end[2].earliest_end_offset += 1;
+        let mut document = FIRST;
+        document[1].document += 1;
+        for (name, other) in [
+            (
+                "end",
+                older("end", &[1, 2, 3], &[(first, &end), (second, &SECOND)]),
+            ),
+            (
+                "document",
+                older(
+                    "document",
+                    &[1, 2, 3],
+                    &[(first, &document), (second, &SECOND)],
+                ),
+            ),
+            (
+                "posting",
+                older(
+                    "posting",
+                    &[1, 2, 3],
+                    &[(first, &FIRST[..2]), (second, &SECOND)],
+                ),
+            ),
+            ("pair", older("pair", &[1, 2, 3], &[(first, &FIRST)])),
+            (
+                "key",
+                older(
+                    "key",
+                    &[1, 2, 3],
+                    &[(first, &FIRST), (BigramKey::new(3, 2), &SECOND)],
+                ),
+            ),
+            (
+                "coverage",
+                older(
+                    "coverage",
+                    &[1, 2, 3, 4],
+                    &[(first, &FIRST), (second, &SECOND)],
+                ),
+            ),
+        ] {
+            assert!(
+                other.same_facts(&current).is_err(),
+                "missed a changed {name}"
+            );
+        }
     }
 
     #[test]
@@ -866,18 +994,27 @@ mod tests {
         )
         .unwrap();
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.seek(SeekFrom::Start((BIGRAM_HEADER_BYTES + 2) as u64))
-            .unwrap();
+        // After the header and the width, a byte says where the IDs are.
+        file.seek(SeekFrom::Start(49)).unwrap();
         file.write_all(&[0]).unwrap();
         drop(file);
 
         let index = BigramIndex::open(&path).unwrap();
         assert!(index.lookup(BigramKey::new(1, 2)).is_err());
+        let mut found = Vec::new();
+        assert!(
+            index
+                .lookup_targets_into(BigramKey::new(1, 2), &[0, 999], &mut found)
+                .is_err()
+        );
     }
 
     #[test]
     fn lookup_rejects_a_posting_outside_the_declared_universe() {
-        let (_directory, path) = fixture();
+        // In version 3 the universe decides the layout; `pair_list` tests that.
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("varints.bin");
+        write_varint_index(&path, &[1, 2], &[(BigramKey::new(1, 2), &FIRST)]);
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::Start(32)).unwrap();
         file.write_all(&300_u64.to_le_bytes()).unwrap();

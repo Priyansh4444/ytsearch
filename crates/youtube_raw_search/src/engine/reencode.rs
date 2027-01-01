@@ -8,14 +8,14 @@
 use super::{
     BlockCache, DOCUMENTS_FILE, GENERATION_FILES, IndexedField, LEXICON_FILE, METADATA_FILE,
     Manifest, POSITIONS_FILE, POSTINGS_FILE, PostingList, RawSearchEngine, TermEntry, VIDEOS_FILE,
-    accelerators, builder, partition, skips::build_skip_entries,
+    accelerators, bigram, builder, partition, skips::build_skip_entries,
 };
 use crate::{Error, Result};
 use serde::Serialize;
 use std::path::Path;
 
 /// Files whose encoding depends on the schema. All others must be identical.
-const REENCODED_FILES: [&str; 7] = [
+const REENCODED_FILES: [&str; 9] = [
     VIDEOS_FILE,
     LEXICON_FILE,
     POSTINGS_FILE,
@@ -23,6 +23,8 @@ const REENCODED_FILES: [&str; 7] = [
     DOCUMENTS_FILE,
     METADATA_FILE,
     accelerators::ACCELERATORS_FILE,
+    bigram::TEXT_BIGRAM_FILE,
+    bigram::TITLE_BIGRAM_FILE,
 ];
 /// Bounds the decoded blocks held at once.
 const DOCUMENTS_PER_CACHE: u32 = 4_096;
@@ -124,6 +126,20 @@ pub(super) fn same_generation(left: &RawSearchEngine, right: &RawSearchEngine) -
         same(&left.checked_bounds(a)?, &right.checked_bounds(b)?, || {
             format!("the accelerators of {term:?}")
         })?;
+    }
+    for (a, b) in [
+        (&a.text_bigrams, &b.text_bigrams),
+        (&a.title_bigrams, &b.title_bigrams),
+    ] {
+        match (a, b) {
+            (Some(a), Some(b)) => a.same_facts(b)?,
+            (None, None) => {}
+            _ => {
+                return Err(Error::Corrupt(
+                    "only one generation has bigrams".to_string(),
+                ));
+            }
+        }
     }
     same_documents(left, right)?;
     Ok(postings)

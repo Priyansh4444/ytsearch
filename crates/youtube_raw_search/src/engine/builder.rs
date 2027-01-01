@@ -1098,26 +1098,22 @@ fn write_oversized_bigram_shard(
 
     // Refinement can no longer split an oversized leaf only when all records
     // have the same complete key. Read the leaf once per field so each posting
-    // list is coalesced and encoded in document order without materializing a
-    // corpus-sized Vec. The iterator also validates the exact-key invariant.
+    // list is coalesced in document order. Its encoding depends on how many
+    // postings it has, so they are held in memory, 8 bytes each: 8.5 MB for the
+    // largest pair of the corpus of 2027-01-01. The iterator also validates the
+    // exact-key invariant.
     let text_postings =
         CoalescedBigramShardPostings::open(path, expected_key.clone(), IndexedField::Text)?;
-    if retained {
-        text.append_iter(pair.encoded, text_postings)?;
-    } else {
-        for posting in text_postings {
-            posting?;
-        }
+    let text_postings = text_postings.collect::<Result<Vec<_>>>()?;
+    if retained && !text_postings.is_empty() {
+        text.append(pair.encoded, &text_postings)?;
     }
 
     let title_postings =
         CoalescedBigramShardPostings::open(path, expected_key, IndexedField::Title)?;
-    if retained {
-        title.append_iter(pair.encoded, title_postings)?;
-    } else {
-        for posting in title_postings {
-            posting?;
-        }
+    let title_postings = title_postings.collect::<Result<Vec<_>>>()?;
+    if retained && !title_postings.is_empty() {
+        title.append(pair.encoded, &title_postings)?;
     }
     Ok(())
 }

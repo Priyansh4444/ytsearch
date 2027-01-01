@@ -21,7 +21,7 @@ const GENERATION_MANIFEST: &str = "manifest.json";
 const REMOTE_PUBLICATION_WORK: &str = "work/remote-publication";
 // A reader and a builder must agree on this. An active generation of an older
 // schema keeps serving until the first publication replaces it.
-pub const RAW_GENERATION_FORMAT: &str = "raw-index-schema-10-v1";
+pub const RAW_GENERATION_FORMAT: &str = "raw-index-schema-11-v1";
 const CORPUS_IDENTITY_DOMAIN: &[u8] = b"ytsearch raw corpus identity v1\0";
 
 #[derive(Clone, Debug)]
