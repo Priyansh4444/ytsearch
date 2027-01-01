@@ -17,10 +17,25 @@ if (!requestsFile || !runsArgument || ports.length < 1 || ports.length > 2) {
   process.exit(2);
 }
 const runs = Number(runsArgument);
+if (!Number.isSafeInteger(runs) || runs < 1) {
+  console.error("runs must be a positive integer");
+  process.exit(2);
+}
+if (
+  ports.some((port) => !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) ||
+  new Set(ports).size !== ports.length
+) {
+  console.error("ports must be distinct integers from 1 to 65535");
+  process.exit(2);
+}
 const requests = readFileSync(requestsFile, "utf8")
   .split("\n")
   .map((line) => line.trim())
   .filter(Boolean);
+if (requests.length === 0) {
+  console.error("request workload is empty");
+  process.exit(2);
+}
 const TIMING_FIELDS = new Set(["search_time_ms", "search_cutoff"]);
 
 function canonical(value: unknown): unknown {
@@ -36,17 +51,32 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
+function validSearchResponse(value: unknown, hits: string): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const fields = value as Record<string, unknown>;
+  const found = fields.found;
+  if (typeof found !== "number" || !Number.isSafeInteger(found) || found < 0) return false;
+  return Array.isArray(fields[hits]);
+}
+
 async function get(port: string, path: string): Promise<{ ms: number; hash: string }> {
+  const url = new URL(`http://[::1]:${port}${path}`);
   const started = performance.now();
-  const response = await fetch(`http://[::1]:${port}${path}`, {
+  const response = await fetch(url, {
     headers: { "x-raw-search-key": "perf-local" },
   });
   const body = await response.text();
   const ms = performance.now() - started;
   if (!response.ok) throw new Error(`${response.status} from :${port} for ${path}: ${body}`);
-  const hash = createHash("sha256")
-    .update(JSON.stringify(canonical(JSON.parse(body))))
-    .digest("hex");
+  const result: unknown = JSON.parse(body);
+  // Raw Search groups only by video_id. Empty pages (including those beyond
+  // the last result) are valid; identical error envelopes are not parity.
+  const hits = url.searchParams.get("group_by") === "video_id" ? "grouped_hits" : "hits";
+  if (!validSearchResponse(result, hits)) {
+    throw new Error(`invalid search response from :${port} for ${path}: found or ${hits}`);
+  }
+  const normalized = JSON.stringify(canonical(result));
+  const hash = createHash("sha256").update(normalized).digest("hex");
   return { ms, hash };
 }
 
@@ -82,15 +112,18 @@ if (ports.length === 1) {
   const logRatios: number[] = [];
   for (const path of requests) {
     const times: Record<string, number[]> = { [portA]: [], [portB]: [] };
-    const hashes: Record<string, string> = {};
+    let differs = false;
     for (let run = 0; run < runs; run++) {
+      const hashes: Record<string, string> = {};
       for (const port of run % 2 === 0 ? [portA, portB] : [portB, portA]) {
         const { ms, hash } = await get(port, path);
         times[port]!.push(ms);
         hashes[port] = hash;
       }
+      // Do not overwrite an earlier mismatch with a successful final repetition.
+      if (hashes[portA] !== hashes[portB]) differs = true;
     }
-    if (hashes[portA] !== hashes[portB]) {
+    if (differs) {
       mismatches += 1;
       console.error(`response differs: ${path}`);
     }
