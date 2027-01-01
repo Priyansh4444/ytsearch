@@ -9,10 +9,10 @@ FROM denoland/deno:bin-2.9.7 AS deno
 
 FROM debian:bookworm-slim AS asr-builder
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential cmake git curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY scripts/build-whisper-cpp.sh /tmp/build-whisper-cpp.sh
-RUN /bin/sh /tmp/build-whisper-cpp.sh
+COPY scripts/build-transcriber.sh /tmp/build-transcriber.sh
+RUN /bin/sh /tmp/build-transcriber.sh
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -21,8 +21,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=deno /deno /usr/local/bin/deno
 COPY --from=asr-builder /opt/ytsearch-asr /opt/ytsearch-asr
-RUN ln -s /opt/ytsearch-asr/bin/whisper-cli /usr/local/bin/whisper-cli \
-    && ln -s /opt/ytsearch-asr/share /usr/local/share/ytsearch-asr
+RUN ln -s /opt/ytsearch-asr/bin/crispasr /usr/local/bin/crispasr \
+    && ln -s /opt/ytsearch-asr/share /usr/local/share/ytsearch-asr \
+    && ffmpeg -loglevel error -f lavfi -i anullsrc=r=16000:cl=mono -t 1 /tmp/silence.wav \
+    && crispasr -m /usr/local/share/ytsearch-asr/cohere-transcribe-2-nano-q8_0.gguf \
+      -f /tmp/silence.wav -l en -ng -ojf -of /tmp/silence -t 1 >/dev/null 2>&1 \
+    && grep -q '"transcription"' /tmp/silence.json \
+    && rm /tmp/silence.*
 COPY --from=builder /app/target/release/youtube-api /usr/local/bin/youtube-api
 COPY --from=builder /app/target/release/ytsearch /usr/local/bin/ytsearch
 COPY scripts/cloud-index-queue-entrypoint.sh /usr/local/bin/cloud-index-queue

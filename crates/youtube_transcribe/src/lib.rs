@@ -15,6 +15,8 @@ use youtube_ytdlp::{MIN_AUDIO_BYTES, YtDlpTranscriptSource};
 
 const MAX_AUDIO_BYTES: u64 = 1_500_000_000;
 const MAX_DURATION_MS: u32 = 12 * 60 * 60 * 1000;
+/// Room for about four seconds of speech, like a caption line.
+const MAX_LINE_CHARS: usize = 60;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 static CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
 
@@ -465,7 +467,9 @@ impl AudioTranscriptSource {
                     .arg(model)
                     .arg("-f")
                     .arg(chunk)
-                    .args(["-l", "en", "-ng", "-oj", "-of"])
+                    // Full JSON carries word times, which a model that returns
+                    // one block per chunk needs for precise timestamps.
+                    .args(["-l", "en", "-ng", "-ojf", "-of"])
                     .arg(output)
                     .arg("-t")
                     .arg(threads.to_string());
@@ -550,11 +554,53 @@ struct WhisperOutput {
 struct WhisperSegment {
     offsets: WhisperOffsets,
     text: String,
+    #[serde(default)]
+    words: Vec<WhisperWord>,
+}
+#[derive(Deserialize)]
+struct WhisperWord {
+    offsets: WhisperOffsets,
+    text: String,
 }
 #[derive(Deserialize)]
 struct WhisperOffsets {
     from: u32,
     to: u32,
+}
+
+impl WhisperSegment {
+    /// Splits a segment with timed words into lines of up to `MAX_LINE_CHARS`
+    /// that also end with each sentence, so search results can link to the line
+    /// instead of the whole chunk. A segment without word times stays whole.
+    fn into_lines(self) -> Vec<Self> {
+        if self.words.is_empty() {
+            return vec![self];
+        }
+        let mut lines: Vec<Self> = Vec::new();
+        for word in self.words {
+            // Alignment can give a short word no length.
+            let to = word.offsets.to.max(word.offsets.from.saturating_add(1));
+            match lines.last_mut() {
+                Some(line)
+                    if !line.text.ends_with(['.', '?', '!'])
+                        && line.text.len().saturating_add(word.text.len()) < MAX_LINE_CHARS =>
+                {
+                    line.text.push(' ');
+                    line.text.push_str(&word.text);
+                    line.offsets.to = line.offsets.to.max(to);
+                }
+                _ => lines.push(Self {
+                    offsets: WhisperOffsets {
+                        from: word.offsets.from,
+                        to,
+                    },
+                    text: word.text,
+                    words: Vec::new(),
+                }),
+            }
+        }
+        lines
+    }
 }
 
 fn parse_whisper_output(
@@ -566,7 +612,11 @@ fn parse_whisper_output(
     let output: WhisperOutput =
         serde_json::from_slice(bytes).map_err(|error| failed(video_id, error))?;
     let mut segments = Vec::new();
-    for segment in output.transcription {
+    let lines = output
+        .transcription
+        .into_iter()
+        .flat_map(WhisperSegment::into_lines);
+    for segment in lines {
         let text = segment
             .text
             .split_whitespace()
@@ -758,6 +808,39 @@ mod tests {
                 .is_empty()
         );
         assert!(parse_whisper_output("id", br#"{"transcription":[{"offsets":{"from":0,"to":30000},"text":" [BLANK_AUDIO] "}]}"#, 0, 30_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn timed_words_become_short_lines_that_keep_every_word() {
+        // Recorded from CrispASR 0.8.61 with Cohere Transcribe 2 Nano.
+        let recorded = include_bytes!("../fixtures/nano-words.json");
+        let lines = parse_whisper_output("id", recorded, 60_000, 90_000).unwrap();
+        let text = |lines: &[TranscriptSegment]| {
+            let texts: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+            texts.join(" ")
+        };
+        let whole: serde_json::Value = serde_json::from_slice(recorded).unwrap();
+        let spoken = whole["transcription"][0]["text"].as_str().unwrap();
+        assert_eq!(text(&lines), spoken.trim());
+        assert!(lines.iter().all(|line| line.text.len() <= MAX_LINE_CHARS));
+        // whisper.cpp, run on the same audio, starts these lines at 4.1 s,
+        // 13.4 s and 22.8 s.
+        for (start, sentence) in [
+            (4_100, "This, I"),
+            (13_420, "And it's"),
+            (22_820, "This is"),
+        ] {
+            let line = lines.iter().find(|line| line.text.starts_with(sentence));
+            assert!(line.unwrap().start_ms.abs_diff(60_000 + start) < 200);
+        }
+    }
+
+    #[test]
+    fn a_word_without_length_still_makes_a_valid_line() {
+        let output = br#"{"transcription":[{"offsets":{"from":0,"to":900},"text":"Yes. Go","words":[{"text":"Yes.","offsets":{"from":400,"to":400}},{"text":"Go","offsets":{"from":500,"to":900}}]}]}"#;
+        let lines = parse_whisper_output("id", output, 0, 30_000).unwrap();
+        assert_eq!((lines[0].start_ms, lines[0].end_ms), (400, 401));
+        assert_eq!(lines[1].text, "Go");
     }
 
     #[tokio::test]

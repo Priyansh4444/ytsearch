@@ -39,7 +39,7 @@ if [[ "$kind" = raw-reader-overlay ]]; then
     config/qdrant-semantic.reader.yaml)
 fi
 if [[ "$kind" = raw-indexer-overlay ]]; then
-  extra_build_inputs=(scripts/build-whisper-cpp.sh)
+  extra_build_inputs=(scripts/build-transcriber.sh)
 fi
 if [[ ! "$BASE_IMAGE" =~ @sha256:([0-9a-f]{64})$ ]]; then
   printf 'BASE_IMAGE must name an immutable sha256 digest, got: %s\n' "$BASE_IMAGE" >&2

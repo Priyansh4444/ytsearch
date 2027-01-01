@@ -54,8 +54,10 @@
   audio inference. A validated final transcript cache also reopens the video
   without requiring an ASR runtime. Private, members-only, paid, deleted,
   bot-challenged and rate-limited outcomes retain their access/cooldown policy.
-- Cloud indexer images contain checksum-verified `base.en` and pinned CPU
-  whisper.cpp. `TRANSCRIBE_MISSING=1` enables the same arguments for queue,
+- Cloud indexer images contain checksum-verified Cohere Transcribe 2 Nano and
+  CrispASR, a whisper.cpp fork with the same arguments. Inference peaks near 1 GB
+  of memory, so the worker needs 2 GB. The model returns one block per chunk with
+  timed words, which the indexer splits into caption-length lines. `TRANSCRIBE_MISSING=1` enables the same arguments for queue,
   daily catalog and idle gap repair. `TRANSCRIPTION_BUDGET_SECONDS=480` is an
   aggregate active-work budget per CLI invocation, shared across all catalog
   creators; caption/cache processing continues when it runs out. `transcription`
@@ -68,7 +70,7 @@
   audio files; a full work cache allows existing videos to resume before new
   downloads. Final transcripts commit atomically to `$TRANSCRIPT_CACHE_DIR/<id>.json`
   only after every chunk completes; successful commits remove intermediate audio.
-- Whisper can decode a final segment beyond the supplied audio window. Clip
+- whisper.cpp can decode a final segment beyond the supplied audio window. Clip
   segments to their intersection with actual audio, discard padding-only segments,
   and reject reversed or unordered ranges. The real canary produced both
   `29520..30020` and `29600..30600` on 30-second chunks. A one-frame tolerance
