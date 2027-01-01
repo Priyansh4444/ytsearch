@@ -299,6 +299,24 @@ chmod +x "$tmp/bin/publication-curl" "$tmp/bin/publication-publish" \
   "$tmp/bin/publication-resource" "$tmp/bin/publication-builder-resource"
 mkdir -p "$tmp/publication-bin"
 ln -s "$tmp/bin/publication-curl" "$tmp/publication-bin/curl"
+# The CI runner's wall clock jumped backward by 344 ms during a mock
+# request. Use a shared monotonic clock for this synthetic publisher and
+# its workers; production still rejects invalid wall-clock evidence.
+cat > "$tmp/publication-bin/date" <<'EOF'
+#!/usr/bin/env python3
+import os
+import sys
+import time
+
+if sys.argv[1:] == ["+%s%3N"]:
+    print(time.monotonic_ns() // 1_000_000)
+elif sys.argv[1:] == ["+%s"]:
+    print(time.monotonic_ns() // 1_000_000_000)
+else:
+    os.execv(os.environ["FIXTURE_REAL_DATE"], [os.environ["FIXTURE_REAL_DATE"], *sys.argv[1:]])
+EOF
+export FIXTURE_REAL_DATE="$(command -v date)"
+chmod +x "$tmp/publication-bin/date"
 mkdir -p "$tmp/publication-output"
 touch "$tmp/publication-output/activation-ready" \
   "$tmp/publication-output/activation-continue"
