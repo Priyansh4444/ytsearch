@@ -388,6 +388,45 @@ impl RawSearchEngine {
 
     /// One plan's text and match sets, and its window bound and mask
     /// contributions.
+    fn analyze_title_alternative(
+        &self,
+        alternative: &super::conjunction::TermAlternative,
+        window_documents: u32,
+        plan_title: &mut DocumentBits,
+        window_masks: &mut [u8],
+        window_maxima: &mut [f32],
+    ) -> Result<()> {
+        let exact_mask = alternative.fields.exact_mask;
+        for (video, score) in self.title_video_scores(alternative)? {
+            let video_documents = &self.inner.videos[video as usize].documents;
+            set_video_documents(plan_title, video_documents);
+            let Some(first) = video_documents.first() else {
+                continue;
+            };
+            let Some(last) = video_documents.last() else {
+                continue;
+            };
+            let invalid_window =
+                || Error::Corrupt("title match outside the bound windows".to_string());
+            let window_index = |document: u32| {
+                document
+                    .checked_div(window_documents)
+                    .and_then(|window| usize::try_from(window).ok())
+                    .ok_or_else(invalid_window)
+            };
+            let first_window = window_index(first)?;
+            let last_window = window_index(last)?;
+            let masks = window_masks
+                .get_mut(first_window..=last_window)
+                .ok_or_else(invalid_window)?;
+            let maxima = window_maxima
+                .get_mut(first_window..=last_window)
+                .ok_or_else(invalid_window)?;
+            add_title_bounds(masks, maxima, exact_mask, score);
+        }
+        Ok(())
+    }
+
     fn analyze_plan(
         &self,
         plan: &TermPlan,
@@ -466,32 +505,13 @@ impl RawSearchEngine {
             }
             if alternative.fields.title {
                 window_maxima.fill(0.0);
-                for (video, score) in self.title_video_scores(alternative)? {
-                    let video_documents = &self.inner.videos[video as usize].documents;
-                    set_video_documents(&mut plan_title, video_documents);
-                    let (Some(first), Some(last)) =
-                        (video_documents.first(), video_documents.last())
-                    else {
-                        continue;
-                    };
-                    let invalid_window =
-                        || Error::Corrupt("title match outside the bound windows".to_string());
-                    let window_index = |document: u32| {
-                        document
-                            .checked_div(window_documents)
-                            .and_then(|window| usize::try_from(window).ok())
-                            .ok_or_else(invalid_window)
-                    };
-                    let first_window = window_index(first)?;
-                    let last_window = window_index(last)?;
-                    let masks = window_masks
-                        .get_mut(first_window..=last_window)
-                        .ok_or_else(invalid_window)?;
-                    let maxima = window_maxima
-                        .get_mut(first_window..=last_window)
-                        .ok_or_else(invalid_window)?;
-                    add_title_bounds(masks, maxima, exact_mask, score);
-                }
+                self.analyze_title_alternative(
+                    alternative,
+                    window_documents,
+                    &mut plan_title,
+                    &mut window_masks,
+                    &mut window_maxima,
+                )?;
                 for (window, maximum) in window_maxima.iter().enumerate() {
                     if alternative_bounds && *maximum > 0.0 {
                         window_bounds[window] += f64::from(*maximum);
