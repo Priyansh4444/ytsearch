@@ -1,0 +1,56 @@
+namespace ytsearch.profile
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(value_name: "PID", help: "sample this process") pid: Option<u64>,
+    @cli.Command(value_name: "PATH", help: "inspect this ELF binary instead") binary: Option<str>,
+    @cli.Command(value_name: "NAME", help: "disassemble only this symbol") symbol: Option<str>,
+    @cli.Command(value_name: "DIR", help: "the memory cgroup, if it can't be detected") cgroup: Option<str>,
+    @cli.Command(value_name: "N", default: "1", help: "how many samples to take") samples: u64,
+    @cli.Command(value_name: "SECONDS", default: "1", help: "time between samples") interval: f64,
+}
+
+priv fn usage(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ytsearch-profile: $message")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli.run_as<Args>("ytsearch-profile", "1") { args => run(args) }
+    }
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if args.samples < 1 || !(args.interval > 0.0) { return usage("PID, samples and interval must be positive") }
+    try {
+        match (args.pid, args.binary) {
+            (.Some(pid), .None) => {
+                if pid < 1 { return usage("PID, samples and interval must be positive") }
+                let group = match args.cgroup {
+                    .Some(path) => cgroup_at(path),
+                    .None => detect(pid, "/proc", "/sys/fs/cgroup"),
+                }
+                for i in 0..args.samples {
+                    if i > 0 { std.sys.Clock.sleep(std.time.Duration { ns: (args.interval * 1000000000.0).to_i64() }) }
+                    std.sys.Stdio.write_out("${sample(pid, group, "/proc")?.encode()}\n")?
+                }
+            },
+            (.None, .Some(binary)) => {
+                let text = std.json.format_pretty(inspect(binary, args.symbol)?.encode())?
+                std.sys.Stdio.write_out("$text\n")?
+            },
+            _ => return usage("give exactly one of --pid and --binary"),
+        }
+        0
+    } catch {
+        NoProcess { pid } => { std.sys.Stdio.eprintln("Can't read memory for PID $pid"); 1 },
+        InspectError.Tool { name } => { std.sys.Stdio.eprintln("$name failed"); 1 },
+        InspectError.NoInstructions => {
+            std.sys.Stdio.eprintln("No instructions found; the binary may be stripped or the symbol may not match.")
+            1
+        },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("The report is not valid JSON."); 1 },
+    }
+}

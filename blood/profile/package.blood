@@ -1,0 +1,6 @@
+/// Read-only memory sampler and offline ELF inspector for the serving machines.
+Package {
+    name: "ytsearch.profile"
+    src: "."
+    entry: "ytsearch.profile.main"
+}

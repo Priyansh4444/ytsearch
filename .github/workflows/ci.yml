@@ -26,6 +26,8 @@ jobs:
         with:
           bun-version-file: package.json
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the pinned Blood compiler
+        run: scripts/setup-blood.sh >> "$GITHUB_PATH"
       - run: bun install --frozen-lockfile
       - name: Install Chromium
         run: bunx playwright install --with-deps chromium

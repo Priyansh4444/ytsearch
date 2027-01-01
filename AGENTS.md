@@ -1,6 +1,8 @@
 # ytsearch
 
-Rust ingestion/API and Raw index, Solid frontend, Cloudflare Worker.
+Rust ingestion/API and Raw index, Solid frontend, Cloudflare Worker. Moving to
+Blood one package at a time in `blood/`; `scripts/setup-blood.sh` installs the
+pinned compiler. Prove each swap against the code it replaces, then delete that code.
 `raw` is the only backend. [Architecture](docs/architecture.md) owns boundaries;
 [production inventory](config/fly-production-resources.json) owns resource identities.
 
