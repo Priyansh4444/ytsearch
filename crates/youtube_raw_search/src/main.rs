@@ -8,8 +8,7 @@ use youtube_search_service::{SearchBackend, ServerConfig};
 const USAGE: &str = "usage: youtube-raw-search build <chunks.jsonl> <channels.jsonl> <index-dir> | accelerate <index-dir> | reencode <index-dir> <new-index-dir> | serve [index-dir] | serve-mutable | slice <input.jsonl> <output.jsonl> <max-videos>";
 const DEFAULT_BIND: &str = "[::]:8108";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
@@ -17,7 +16,29 @@ async fn main() -> ExitCode {
                 .unwrap_or_else(|_| "youtube_raw_search=info".into()),
         )
         .init();
-    match run().await {
+    // Before the runtime starts its threads, so every one of them allocates
+    // under the same limits.
+    let serving = matches!(
+        env::args().nth(1).as_deref(),
+        Some("serve" | "serve-mutable")
+    );
+    if serving {
+        let bounded = youtube_raw_search::bound_heap_retention();
+        tracing::info!(bounded, "configured reader heap retention");
+    }
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(Box::<dyn std::error::Error>::from)
+        .and_then(|runtime| {
+            runtime.block_on(async {
+                if serving {
+                    youtube_raw_search::trim_heap_in_background()?;
+                }
+                run().await
+            })
+        });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "raw search experiment failed");

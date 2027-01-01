@@ -3,6 +3,7 @@ mod cache_io;
 mod engine;
 mod format;
 mod fuzzy;
+mod heap;
 mod mutable;
 mod positions;
 mod publisher;
@@ -14,6 +15,7 @@ pub use engine::{
     BuildReport, RawSearchEngine, ReencodeReport, SliceReport, accelerate_generation, build_index,
     reencode_generation, slice_corpus,
 };
+pub use heap::{bound_heap_retention, return_freed_memory, trim_heap_in_background};
 pub use mutable::MutationStore;
 pub use publisher::{
     DetachedGeneration, GenerationBuilder, GenerationCompatibility, Publisher, PublisherPaths,
