@@ -34,6 +34,36 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
   --argjson required_concurrency "$required_concurrency" \
   --arg contract_policy "$contract_policy" '
   def request_ok: if has("request_ok") then .request_ok else .ok end;
+  def nonnegative_integer:
+    if type == "number" then . >= 0 and floor == . else false end;
+  def valid_row:
+    if type == "object" then
+      (.worker | nonnegative_integer) and .worker > 0 and
+      (.started_ms | nonnegative_integer) and
+      (.ended_ms | nonnegative_integer) and
+      .started_ms <= .ended_ms
+    else false end;
+  # Each load_worker issues serial requests. Overlapping positive intervals
+  # from one worker cannot prove additional concurrent readers.
+  def overlapping_worker:
+    sort_by(.started_ms, .ended_ms) |
+    reduce .[] as $row
+      ({end:null,overlap:false};
+        if .end != null and $row.started_ms < .end then
+          .overlap = true
+        else . end |
+        .end = ([.end, $row.ended_ms] | max)) |
+    .overlap;
+  # Wall-clock samples can overlap within a worker. Union the per-worker
+  # intervals before the sweep, so it can contribute at most one active
+  # request at any point even with repeated timestamps or duplicate rows.
+  def merge_intervals:
+    sort_by(.started_ms, .ended_ms) |
+    reduce .[] as $row
+      ([];
+        if length == 0 or $row.started_ms >= .[-1].ended_ms then . + [$row]
+        elif $row.ended_ms > .[-1].ended_ms then .[-1].ended_ms = $row.ended_ms
+        else . end);
   def interval_coverage:
     sort_by(.started_ms, .ended_ms) |
     reduce .[] as $interval
@@ -49,18 +79,21 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
           .end = $interval.ended_ms
         else . end) |
     .total;
-  [.[] | select(
-    (.worker | type) == "number" and
-    (.started_ms | type) == "number" and
-    (.ended_ms | type) == "number" and
-    .started_ms < .ended_ms
-  )] as $rows |
-  ([$rows[] |
+  [.[] | select(valid_row)] as $rows |
+  (length - ($rows | length)) as $invalid_rows |
+  # A millisecond clock can give a completed request a zero-length interval.
+  # Count it for errors and samples, but never as proof of concurrency.
+  ($rows | map(select(.started_ms < .ended_ms))) as $intervals |
+  ($intervals | group_by(.worker) | map(select(overlapping_worker)) | length)
+    as $overlapping_workers |
+  ([$intervals[] |
     select(.started_ms < $publication_ended and .ended_ms > $publication_started) |
     .started_ms = ([.started_ms, $publication_started] | max) |
     .ended_ms = ([.ended_ms, $publication_ended] | min)
   ]) as $publication_rows |
-  ($publication_rows | map(
+  ($publication_rows | group_by(.worker) | map(merge_intervals) | add // [])
+    as $worker_intervals |
+  ($worker_intervals | map(
     {time:.started_ms,delta:1},
     {time:.ended_ms,delta:-1}
   ) | sort_by(.time, .delta)) as $events |
@@ -78,6 +111,8 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
   ] | min // 0) as $minimum_worker_covered_ms |
   {
     samples:($rows | length),
+    invalid_rows:$invalid_rows,
+    overlapping_workers:$overlapping_workers,
     errors:([$rows[] | select(
       if $contract_policy == "record-only" then (request_ok != true) else (.ok != true) end
     )] | length),
@@ -85,14 +120,8 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
       request_ok == true and ((.contract_valid // .ok) != true)
     )] | length),
     workers:([$rows[].worker] | unique | length),
-    workers_observed_across_publication:([
-      $rows | group_by(.worker)[] |
-      select(any(.[]; .started_ms < $publication_ended and .ended_ms > $publication_started))
-    ] | length),
-    requests_overlapping_publication:([
-      $rows[] |
-      select(.started_ms < $publication_ended and .ended_ms > $publication_started)
-    ] | length),
+    workers_observed_across_publication:([$publication_rows[].worker] | unique | length),
+    requests_overlapping_publication:($publication_rows | length),
     peak_in_flight_requests:$sweep.max_concurrency,
     minimum_worker_covered_ms:$minimum_worker_covered_ms,
     required_concurrency_covered_ms:$sweep.required_coverage_ms
@@ -101,6 +130,7 @@ summary="$(jq -sce --argjson publication_started "$publication_started_ms" \
 
 if ! jq -e --argjson required_concurrency "$required_concurrency" '
   .samples >= $required_concurrency and
+  .invalid_rows == 0 and
   .errors == 0 and
   .workers == $required_concurrency and
   .workers_observed_across_publication == $required_concurrency and
@@ -108,7 +138,7 @@ if ! jq -e --argjson required_concurrency "$required_concurrency" '
   .peak_in_flight_requests >= $required_concurrency
 ' <<<"$summary" >/dev/null; then
   printf '%s\n' "$summary"
-  printf 'publication load did not prove %s active workers and peak in-flight requests\n' \
+  printf 'publication load did not prove valid evidence for %s active workers and peak in-flight requests\n' \
     "$required_concurrency" >&2
   exit 1
 fi

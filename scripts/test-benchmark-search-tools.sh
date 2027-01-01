@@ -19,6 +19,30 @@ finish() {
     find "$tmp" -path '*publication*' -type f \
       \( -name '*evidence.json' -o -name '*summary.json' -o -name '*.stdout' \
       -o -name '*.stderr' -o -name publish.log \) -exec tail -n 40 -v {} + >&2
+    # Preserve bounded timing diagnostics from the synthetic fixtures before
+    # cleanup, without printing any query text, URLs or response bodies.
+    for evidence in "$tmp"/publication-*/build.jsonl "$tmp"/publication-*/activation.jsonl; do
+      [ -f "$evidence" ] || continue
+      printf '==> %s timing rows <==\n' "$evidence" >&2
+      jq -sc '
+        def integer: if type == "number" then . >= 0 and floor == . else false end;
+        def valid:
+          if type == "object" then
+            (.worker | integer) and .worker > 0 and
+            (.started_ms | integer) and (.ended_ms | integer) and
+            .started_ms <= .ended_ms
+          else false end;
+        def timing:
+          if type == "object" then {worker,started_ms,ended_ms}
+          else {row_type:type} end;
+        {
+          rows:length,
+          invalid:([.[] | select(valid | not) | timing] | .[:10]),
+          first:(.[:10] | map(timing)),
+          last:(.[-10:] | map(timing))
+        }
+      ' "$evidence" >&2 || true
+    done
   fi
   rm -rf "$tmp"
 }
@@ -275,6 +299,24 @@ chmod +x "$tmp/bin/publication-curl" "$tmp/bin/publication-publish" \
   "$tmp/bin/publication-resource" "$tmp/bin/publication-builder-resource"
 mkdir -p "$tmp/publication-bin"
 ln -s "$tmp/bin/publication-curl" "$tmp/publication-bin/curl"
+# The CI runner's wall clock jumped backward by 344 ms during a mock
+# request. Use a shared monotonic clock for this synthetic publisher and
+# its workers; production still rejects invalid wall-clock evidence.
+cat > "$tmp/publication-bin/date" <<'EOF'
+#!/usr/bin/env python3
+import os
+import sys
+import time
+
+if sys.argv[1:] == ["+%s%3N"]:
+    print(time.monotonic_ns() // 1_000_000)
+elif sys.argv[1:] == ["+%s"]:
+    print(time.monotonic_ns() // 1_000_000_000)
+else:
+    os.execv(os.environ["FIXTURE_REAL_DATE"], [os.environ["FIXTURE_REAL_DATE"], *sys.argv[1:]])
+EOF
+export FIXTURE_REAL_DATE="$(command -v date)"
+chmod +x "$tmp/publication-bin/date"
 mkdir -p "$tmp/publication-output"
 touch "$tmp/publication-output/activation-ready" \
   "$tmp/publication-output/activation-continue"
