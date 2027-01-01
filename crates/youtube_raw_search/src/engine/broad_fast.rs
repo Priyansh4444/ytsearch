@@ -76,6 +76,7 @@ pub(super) fn accelerated_group_order(sort_by: Option<&str>) -> Option<GroupOrde
     }
 }
 
+#[derive(Clone)]
 pub(super) struct DocumentBits {
     words: Vec<u64>,
 }
@@ -524,9 +525,7 @@ impl RawSearchEngine {
                 *window += maximum;
             }
         }
-        let mut matched = DocumentBits {
-            words: plan_text.words.clone(),
-        };
+        let mut matched = plan_text.clone();
         matched.or_assign(&plan_title);
         Ok(PlanAnalysis {
             text: plan_text,
