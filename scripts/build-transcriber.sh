@@ -9,10 +9,10 @@ destination="${1:-/opt/ytsearch-asr}"
 runtime_version=v0.8.61
 runtime_sha256=f1ada06d9b60820d5367df9b1b4f53aca3197000c2228821a9faa93cc8de474b
 model_revision=e6ea048e799a67d0d41085ccb48d72f34a6aaecb
-model=cohere-transcribe-2-nano-q8_0.gguf
+model=cohere-transcribe-2-nano-q5_k.gguf
 # Also the file's Git LFS object:
 # https://huggingface.co/api/models/cstr/cohere-transcribe-2.0-nano-GGUF/tree/e6ea048e799a67d0d41085ccb48d72f34a6aaecb
-model_sha256=190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037
+model_sha256=3382370e11f8bc6bf69e98873af20fc8fdb04f30bdc57521640f740405f5acbe
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM

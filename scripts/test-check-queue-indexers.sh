@@ -13,6 +13,16 @@ jq -n '[
 ]' > "$RAW_READER_MACHINES_JSON_FILE"
 entrypoint_b64="$(base64 < "$SCRIPT_DIR/cloud-index-queue-entrypoint.sh" | tr -d '\n')"
 creator_list_b64="$(base64 < "$SCRIPT_DIR/indexed-channels.txt" | tr -d '\n')"
+# The image holds one model file. A worker told to open another one stops.
+model="$(sed -n 's/^model=//p' "$SCRIPT_DIR/build-transcriber.sh")"
+for path in Dockerfile Dockerfile.raw-indexer-overlay scripts/cloud-index-queue-entrypoint.sh \
+  scripts/fly-run-queue-indexer.sh scripts/reconcile-raw-queue-worker.sh; do
+  named="$(grep -o '[^/"}]*\.gguf' "$SCRIPT_DIR/../$path" | sort -u)"
+  if [ "$named" != "$model" ]; then
+    echo "$path names the model '$named', but the image installs '$model'" >&2
+    exit 1
+  fi
+done
 
 fixture() {
   state="$1"
@@ -23,7 +33,8 @@ fixture() {
     --arg idle "$idle" \
     --arg restart "$restart" \
     --arg entrypoint "$entrypoint_b64" \
-    --arg creator_list "$creator_list_b64" '[{
+    --arg creator_list "$creator_list_b64" \
+    --arg model "/usr/local/share/ytsearch-asr/$model" '[{
     id:"machine-1",
     name:"ytsearch-queue-raw",
     state:$state,
@@ -36,8 +47,8 @@ fixture() {
         DAILY_UPDATE_INTERVAL_SECONDS:"259200",
         TRANSCRIBE_MISSING:"1",
         WHISPER_BINARY:"/usr/local/bin/crispasr",
-        WHISPER_MODEL:"/usr/local/share/ytsearch-asr/cohere-transcribe-2-nano-q8_0.gguf",
-        WHISPER_THREADS:"2",
+        WHISPER_MODEL:$model,
+        WHISPER_THREADS:"1",
         TRANSCRIPTION_BUDGET_SECONDS:"480",
         DAILY_UPDATE_INITIAL_DELAY_SECONDS:"0",
         DAILY_UPDATE_STATE_FILE:"/var/lib/ytsearch/daily-update.last-completed",

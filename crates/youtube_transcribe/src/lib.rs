@@ -18,8 +18,9 @@ const MAX_DURATION_MS: u32 = 12 * 60 * 60 * 1000;
 /// Room for about four seconds of speech, like a caption line.
 const MAX_LINE_CHARS: usize = 60;
 /// Cohere Transcribe 2 Nano invents sentences for sounds that only resemble
-/// speech. Averaged over a chunk, its token confidence was 0.39 on such a video
-/// and at most 0.74 on reversed speech, against 0.93 or more on clear speech.
+/// speech. Averaged over a chunk, its token confidence was 0.39 on such a video,
+/// against 0.93 or more on clear speech. Reversed speech mostly stays below this
+/// limit, but 3 of 24 clips passed it.
 const MIN_CONFIDENCE: f32 = 0.75;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 static CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
