@@ -1,0 +1,100 @@
+/// Finds the memory cgroup of a process from its membership and our mounts.
+namespace ytsearch.profile
+
+priv struct Membership { version: Version, path: str }
+priv struct Mount { version: Version, root: str, point: str }
+
+/// Mountinfo writes space, tab, newline and backslash as three octal digits.
+pub fn unescape_mount_path(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == 92u8 && i + 3 < value.len() {
+            if octal(value, i + 1) is .Some(byte) {
+                out.push_byte(byte)
+                i = i + 4
+                continue
+            }
+        }
+        out.push_byte(value.byte(i))
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => value.clone() }
+}
+
+priv fn octal(s: str, at: u64) -> Option<u8> {
+    let n: u64 = 0
+    for i in at..at + 3 {
+        let digit = s.byte(i)
+        if digit < 48u8 || digit > 55u8 { return .None }
+        n = n * 8 + (digit - 48u8).to_u64()
+    }
+    if n > 255 { .None } else { .Some(n.to_u8()) }
+}
+
+priv fn names_memory(controllers: str) -> bool { controllers.split(",").contains("memory") }
+
+priv fn memberships(pid: u64, proc_root: str) -> Vec<Membership> needs { std.sys.Fs } {
+    let found: Vec<Membership> = []
+    for line in read("$proc_root/$pid/cgroup").lines() {
+        let parts = std.text.splitn(line, ":", 3)
+        if parts.len() != 3 { continue }
+        let version: Version = if parts[0] == "0" && parts[1].is_empty() { .V2 }
+            else if names_memory(parts[1]) { .V1 }
+            else { continue }
+        let path = parts[2].clone()
+        if !path.starts_with("/") || path.split("/").contains("..") { continue }
+        found.push(Membership { version, path })
+    }
+    move found
+}
+
+/// The mounts as this process sees them. A mount's root can be a delegated
+/// subtree instead of the root of the hierarchy.
+priv fn mounts(proc_root: str) -> Vec<Mount> needs { std.sys.Fs } {
+    let found: Vec<Mount> = []
+    for line in read("$proc_root/self/mountinfo").lines() {
+        let halves = std.text.splitn(line, " - ", 2)
+        if halves.len() != 2 { continue }
+        let left = std.text.split_whitespace(halves[0])
+        let right = std.text.split_whitespace(halves[1])
+        if left.len() < 5 || right.len() < 3 { continue }
+        let version: Version = if right[0] == "cgroup2" { .V2 }
+            else if right[0] == "cgroup" && names_memory(right[2]) { .V1 }
+            else { continue }
+        found.push(Mount { version, root: unescape_mount_path(left[3]), point: unescape_mount_path(left[4]) })
+    }
+    move found
+}
+
+/// `path` below `root`, without a leading slash, or none when it is outside.
+pub fn below(path: str, root: str) -> Option<str> {
+    if root == "/" { return .Some(std.text.trim_matches(path, "/")) }
+    if path == root { return .Some("") }
+    if !path.starts_with("$root/") { return .None }
+    .Some(path[root.len() + 1..path.len()].clone())
+}
+
+priv fn cgroup_of(version: Version, base: str, rest: str) -> Option<Cgroup> needs { std.sys.Fs } {
+    let path = if rest.is_empty() { base.clone() } else { "$base/$rest" }
+    let .Some(found) = cgroup_at(path) else { return .None }
+    if found.version == version { .Some(move found) } else { .None }
+}
+
+/// `cgroup_root` is `/sys/fs/cgroup`, except in tests.
+pub fn detect(pid: u64, proc_root: str, cgroup_root: str) -> Option<Cgroup> needs { std.sys.Fs } {
+    let mounted = mounts(proc_root)
+    for member in memberships(pid, proc_root) {
+        for mount in mounted {
+            if mount.version != member.version { continue }
+            let .Some(rest) = below(member.path, mount.root) else { continue }
+            if cgroup_of(member.version, mount.point, rest) is .Some(found) { return .Some(move found) }
+        }
+        // The usual mount points also cover a missing or restricted mountinfo.
+        let rest = below(member.path, "/") ?? ""
+        let usual = if member.version == Version.V2 { cgroup_of(.V2, cgroup_root, rest) }
+            else { cgroup_of(.V1, "$cgroup_root/memory", rest) }
+        if usual is .Some(found) { return .Some(move found) }
+    }
+    .None
+}

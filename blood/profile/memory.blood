@@ -1,0 +1,152 @@
+/// Process and cgroup memory counters, as the kernel reports them.
+namespace ytsearch.profile
+
+priv const V2_COUNTERS: [str; 8] = [
+    "memory.current", "memory.peak", "memory.max",
+    "memory.swap.current", "memory.swap.peak", "memory.swap.max",
+    "memory.zswap.current", "memory.zswap.max",
+]
+/// `memsw` counters are memory plus swap, not swap.
+priv const V1_COUNTERS: [str; 6] = [
+    "memory.usage_in_bytes", "memory.max_usage_in_bytes", "memory.limit_in_bytes",
+    "memory.memsw.usage_in_bytes", "memory.memsw.max_usage_in_bytes",
+    "memory.memsw.limit_in_bytes",
+]
+priv const V2_STAT: [str; 6] = ["anon", "file", "kernel", "shmem", "slab", "file_mapped"]
+/// v1 `rss`, `cache` and `total_*` mean something else than v2 `anon` and `file`,
+/// so each version keeps the kernel's own names.
+priv const V1_STAT: [str; 10] = [
+    "rss", "cache", "swap", "mapped_file", "shmem",
+    "total_rss", "total_cache", "total_swap", "total_mapped_file", "total_shmem",
+]
+priv const V2_EVENTS: [str; 6] = ["low", "high", "max", "oom", "oom_kill", "oom_group_kill"]
+priv const V1_EVENTS: [str; 3] = ["oom_kill_disable", "under_oom", "oom_kill"]
+priv const PROCESS: [str; 6] = ["VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem", "VmSwap"]
+priv const ROLLUP: [str; 6] = ["Pss", "Pss_Anon", "Pss_File", "Pss_Shmem", "Swap", "SwapPss"]
+
+@derive(Copy, Eq, Show)
+pub enum Version { V1, V2 }
+
+pub struct Cgroup { version: Version, path: str }
+
+/// The process has no readable `/proc/PID/status`.
+@derive(Copy, Show)
+pub struct NoProcess { pid: u64 }
+
+/// A file that is missing or unreadable reads as empty: a missing counter is
+/// unavailable, not zero.
+pub fn read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    found.kind == std.sys.FileKind.File
+}
+
+/// The value of a field made only of digits, which is how the kernel writes counts.
+pub fn count(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < 48u8 || text.byte(i) > 57u8 { return .None }
+    }
+    try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// The wanted `key value` lines of `path`, or null when there are none.
+priv fn fields(path: str, keys: [str]) -> std.json.Value needs { std.sys.Fs } {
+    let found = std.json.object()
+    for line in read(path).lines() {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2 { continue }
+        let key = std.text.trim_matches(parts[0], ":")
+        if !listed(keys, key) { continue }
+        if count(parts[1]) is .Some(n) { found.push(key, std.json.Value.from_u64(n)) }
+    }
+    let value = found.finish()
+    if value.len() == 0 { std.json.Value.Null } else { move value }
+}
+
+pub fn cgroup_at(path: str) -> Option<Cgroup> needs { std.sys.Fs } {
+    if is_file("$path/memory.current") { return .Some(Cgroup { version: .V2, path: path.clone() }) }
+    if is_file("$path/memory.usage_in_bytes") { return .Some(Cgroup { version: .V1, path: path.clone() }) }
+    .None
+}
+
+/// Some v1 guests report a peak of zero while memory is in use. A peak below the
+/// current usage is not an observed high-water mark.
+pub fn usable_peak(current: Option<u64>, peak: Option<u64>) -> Option<u64> {
+    let .Some(now) = current else { return .None }
+    let .Some(high) = peak else { return .None }
+    if high > 0 && high >= now { .Some(high) } else { .None }
+}
+
+priv fn counters(path: str, names: [str]) -> std.json.Value needs { std.sys.Fs } {
+    let found = std.json.object()
+    for name in names {
+        let text = read("$path/$name").trim()
+        if text.is_empty() { continue }
+        match count(text) {
+            .Some(n) => found.push(name, std.json.Value.from_u64(n)),
+            .None => found.push(name, std.json.Value.Str { value: text }),
+        }
+    }
+    let value = found.finish()
+    if value.len() == 0 { std.json.Value.Null } else { move value }
+}
+
+priv fn v1_events(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let events = fields("$path/memory.oom_control", V1_EVENTS)
+    let .Some(failures) = count(read("$path/memory.failcnt").trim()) else { return move events }
+    let all = std.json.object()
+    for name in V1_EVENTS {
+        if events.get_view(name) is .Some(v) { all.push(name, v.clone()) }
+    }
+    all.push("failcnt", std.json.Value.from_u64(failures))
+    all.finish()
+}
+
+/// One sample. `proc_root` is `/proc`, except in tests.
+pub fn sample(pid: u64, group: Option<Cgroup>, proc_root: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { NoProcess }
+{
+    let status = fields("$proc_root/$pid/status", PROCESS)
+    if status.is_null() { fail NoProcess { pid } }
+    let out = std.json.object()
+    out.push("time_unix", std.json.Value.from_f64(std.sys.Clock.wall().ns.to_f64() / 1000000000.0))
+    out.push("pid", std.json.Value.from_u64(pid))
+    out.push("process_kib", status)
+    out.push("pss_kib", fields("$proc_root/$pid/smaps_rollup", ROLLUP))
+    let .Some(g) = group else {
+        for name in ["cgroup_version", "cgroup_bytes", "cgroup_stat_bytes", "cgroup_peak_bytes", "cgroup_events"] {
+            out.push(name, std.json.Value.Null)
+        }
+        return out.finish()
+    }
+    let v2 = g.version == Version.V2
+    let bytes = if v2 { counters(g.path, V2_COUNTERS) } else { counters(g.path, V1_COUNTERS) }
+    let stat = "${g.path}/memory.stat"
+    let current = if v2 { "memory.current" } else { "memory.usage_in_bytes" }
+    let highest = if v2 { "memory.peak" } else { "memory.max_usage_in_bytes" }
+    let peak = usable_peak(count_of(bytes, current), count_of(bytes, highest))
+    out.push("cgroup_version", std.json.Value.from_u64(if v2 { 2 } else { 1 }))
+    out.push("cgroup_bytes", bytes)
+    out.push("cgroup_stat_bytes", if v2 { fields(stat, V2_STAT) } else { fields(stat, V1_STAT) })
+    out.push("cgroup_peak_bytes", match peak {
+        .Some(n) => std.json.Value.from_u64(n),
+        .None => std.json.Value.Null,
+    })
+    out.push("cgroup_events", if v2 { fields("${g.path}/memory.events", V2_EVENTS) } else { v1_events(g.path) })
+    out.finish()
+}
+
+priv fn count_of(bytes: std.json.Value, name: str) -> Option<u64> {
+    let .Some(v) = bytes.get_view(name) else { return .None }
+    v.as_u64()
+}

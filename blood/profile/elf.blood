@@ -1,0 +1,155 @@
+/// Counts x86 vector registers in a binary's disassembly.
+namespace ytsearch.profile
+
+@derive(Copy)
+pub struct Vectors {
+    instructions: u64 = 0,
+    xmm: u64 = 0,
+    ymm: u64 = 0,
+    zmm: u64 = 0,
+}
+
+priv fn is_space(c: u8) -> bool { c == 32u8 || (c >= 9u8 && c <= 13u8) }
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn is_word(c: u8) -> bool {
+    is_digit(c) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+/// The offset just past `  401000:` and its blanks, or none when `line` holds
+/// no instruction.
+priv fn instruction_start(line: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < line.len() && is_space(line[i]) { i = i + 1 }
+    let first = i
+    while i < line.len() && (is_digit(line[i]) || (line[i] >= 97u8 && line[i] <= 102u8)) { i = i + 1 }
+    if i == first || i >= line.len() || line[i] != 58u8 { return .None }
+    i = i + 1
+    let blanks = i
+    while i < line.len() && is_space(line[i]) { i = i + 1 }
+    if i == blanks || i >= line.len() { .None } else { .Some(i) }
+}
+
+/// Binutils writes AT&T syntax for x86. Comments and `<symbols>` don't count.
+pub fn Vectors.add(mut seen: Vectors, line: [u8]) {
+    let .Some(start) = instruction_start(line) else { return }
+    seen.instructions = seen.instructions + 1
+    let xmm = false
+    let ymm = false
+    let zmm = false
+    let i = start
+    while i < line.len() && line[i] != 35u8 {
+        if line[i] == 60u8 {
+            if closing(line, i) is .Some(end) { i = end + 1; continue }
+        }
+        if line[i] == 37u8 && i + 4 < line.len() && line[i + 2] == 109u8 && line[i + 3] == 109u8 {
+            let end = i + 4
+            while end < line.len() && is_digit(line[end]) { end = end + 1 }
+            if end > i + 4 && (end == line.len() || !is_word(line[end])) {
+                if line[i + 1] == 120u8 { xmm = true }
+                if line[i + 1] == 121u8 { ymm = true }
+                if line[i + 1] == 122u8 { zmm = true }
+            }
+        }
+        i = i + 1
+    }
+    if xmm { seen.xmm = seen.xmm + 1 }
+    if ymm { seen.ymm = seen.ymm + 1 }
+    if zmm { seen.zmm = seen.zmm + 1 }
+}
+
+/// The `>` that closes the `<` at `open`, unless a comment starts first.
+priv fn closing(line: [u8], open: u64) -> Option<u64> {
+    let i = open + 1
+    while i < line.len() && line[i] != 35u8 {
+        if line[i] == 62u8 { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+@derive(Show)
+pub enum InspectError { Tool { name: str }, NoInstructions }
+
+priv fn output_of(tool: str, args: Vec<str>) -> str needs { std.sys.Process } fails { InspectError } {
+    let command = std.sys.command(tool)
+    for a in args { std.sys.arg(mut command, a) }
+    let ran = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { .. } => fail InspectError.Tool { name: tool.clone() },
+    }
+    if ran.status != (std.sys.Exit.Code { code: 0u8 }) { fail InspectError.Tool { name: tool.clone() } }
+    ran.stdout.clone()
+}
+
+/// Reads the disassembly as it arrives: a release binary's is hundreds of MB.
+priv fn disassemble(path: str, symbol: Option<str>) -> Vectors
+    needs { std.sys.Process }
+    fails { InspectError, std.sys.IoError }
+{
+    let only = match symbol { .Some(s) => "--disassemble=$s", .None => "-d" }
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in ["objdump", only, "--no-show-raw-insn", path.clone()] {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(a)
+        argv.push(move arg)
+    }
+    let child = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    let seen = Vectors {}
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let got = try { child.read_some(mut chunk)? } catch {
+            e => { std.sys.ReadPipeChild.abort(move child); fail e },
+        }
+        if got == 0 { break }
+        let bytes = chunk.view_of()
+        let from: u64 = 0
+        for i in 0..bytes.len() {
+            if bytes[i] != 10u8 { continue }
+            if pending.is_empty() {
+                seen.add(bytes[from..i])
+            } else {
+                pending.push_bytes(bytes[from..i])
+                seen.add(pending.view_of())
+                pending.clear()
+            }
+            from = i + 1
+        }
+        pending.push_bytes(bytes[from..bytes.len()])
+    }
+    if !pending.is_empty() { seen.add(pending.view_of()) }
+    let status = std.sys.ReadPipeChild.close(move child)?
+    if status != (std.sys.Exit.Code { code: 0u8 }) { fail InspectError.Tool { name: "objdump" } }
+    seen
+}
+
+pub fn inspect(binary: str, symbol: Option<str>) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs }
+    fails { InspectError, std.sys.IoError }
+{
+    let path = std.sys.Fs.resolve(binary)?
+    let header = output_of("readelf", ["-hW", path.clone()])?
+    let notes = output_of("readelf", ["-nW", path.clone()])?
+    let seen = disassemble(path, symbol)?
+    if seen.instructions == 0 { fail InspectError.NoInstructions }
+    let registers = std.json.object()
+    if seen.xmm > 0 { registers.push("xmm", std.json.Value.from_u64(seen.xmm)) }
+    if seen.ymm > 0 { registers.push("ymm", std.json.Value.from_u64(seen.ymm)) }
+    if seen.zmm > 0 { registers.push("zmm", std.json.Value.from_u64(seen.zmm)) }
+    let out = std.json.object()
+    out.push("elf_header", std.json.Value.Str { value: header })
+    out.push("elf_notes", std.json.Value.Str { value: notes })
+    out.push("elf_bytes", std.json.Value.from_u64(std.sys.Fs.stat(path)?.len))
+    out.push("instructions", std.json.Value.from_u64(seen.instructions))
+    out.push("x86_vector_register_instructions", registers.finish())
+    out.push("symbol", match symbol {
+        .Some(s) => std.json.Value.Str { value: s.clone() },
+        .None => std.json.Value.Null,
+    })
+    out.push("warning", std.json.Value.Str {
+        value: "Register counts show code presence, not runtime dispatch or speed.",
+    })
+    out.finish()
+}

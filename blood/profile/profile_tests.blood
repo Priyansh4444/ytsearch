@@ -1,0 +1,135 @@
+/// Synthetic `/proc` and cgroup trees: no live process, service or kernel change.
+namespace ytsearch.profile
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn process(membership: str, mountinfo: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/proc/42/cgroup", membership)?
+    put("/proc/42/status", "VmRSS: 123 kB\nVmHWM: 145 kB\nVmSwap: 6 kB\n")?
+    put("/proc/42/smaps_rollup", "Pss: 55 kB\nSwapPss: 2 kB\n")?
+    put("/proc/self/mountinfo", mountinfo)?
+}
+
+/// The sample as JSON, without its time.
+priv fn sampled() -> str needs { std.sys.Fs, std.sys.Clock } fails { NoProcess } {
+    let text = sample(42, detect(42, "/proc", "/cg"), "/proc")?.encode()
+    let at = text.find("\"pid\"") ?? 0
+    text[at..text.len()].clone()
+}
+
+priv fn where_is() -> str needs { std.sys.Fs } {
+    match detect(42, "/proc", "/cg") { .Some(g) => g.path.clone(), .None => "none" }
+}
+
+test "v2 keeps swap apart from memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        put("/cg/app/memory.current", "1000\n")?
+        put("/cg/app/memory.peak", "1400\n")?
+        put("/cg/app/memory.max", "max\n")?
+        put("/cg/app/memory.swap.current", "200\n")?
+        put("/cg/app/memory.stat", "anon 600\nfile 300\nunknown 9\n")?
+        put("/cg/app/memory.events", "oom 2\noom_kill 1\n")?
+        process("0::/app\n", "")?
+        assert where_is() == "/cg/app"
+        assert sampled()? == r#""pid":42,"process_kib":{"VmRSS":123,"VmHWM":145,"VmSwap":6},"pss_kib":{"Pss":55,"SwapPss":2},"cgroup_version":2,"cgroup_bytes":{"memory.current":1000,"memory.peak":1400,"memory.max":"max","memory.swap.current":200},"cgroup_stat_bytes":{"anon":600,"file":300},"cgroup_peak_bytes":1400,"cgroup_events":{"oom":2,"oom_kill":1}}"#
+    }
+}
+
+test "v1 follows a delegated mount and refuses a peak of zero" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        process(
+            "0::/unrelated\n5:memory:/tenant/worker\n",
+            "10 1 0:7 /tenant /memory\\040mount rw - cgroup cgroup rw,memory\n",
+        )?
+        put("/memory mount/worker/memory.usage_in_bytes", "3000\n")?
+        put("/memory mount/worker/memory.max_usage_in_bytes", "0\n")?
+        put("/memory mount/worker/memory.memsw.usage_in_bytes", "4500\n")?
+        put("/memory mount/worker/memory.stat", "rss 100\ncache 200\ntotal_rss 1900\ntotal_swap 500\nanon 7\n")?
+        put("/memory mount/worker/memory.failcnt", "8\n")?
+        put("/memory mount/worker/memory.oom_control", "under_oom 0\noom_kill 1\n")?
+        assert where_is() == "/memory mount/worker"
+        let text = sampled()?
+        assert text.contains(r#""cgroup_version":1,"cgroup_bytes":{"memory.usage_in_bytes":3000,"memory.max_usage_in_bytes":0,"memory.memsw.usage_in_bytes":4500}"#)
+        assert text.contains(r#""cgroup_stat_bytes":{"rss":100,"cache":200,"total_rss":1900,"total_swap":500},"cgroup_peak_bytes":null"#)
+        assert text.contains(r#""cgroup_events":{"under_oom":0,"oom_kill":1,"failcnt":8}"#)
+    }
+}
+
+test "v1 uses the conventional mount and a valid peak" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        process("7:memory:/job\n", "")?
+        put("/cg/memory/job/memory.usage_in_bytes", "500\n")?
+        put("/cg/memory/job/memory.max_usage_in_bytes", "700\n")?
+        assert where_is() == "/cg/memory/job"
+        let text = sampled()?
+        assert text.contains(r#""cgroup_peak_bytes":700"#)
+        assert !text.contains("memsw")
+    }
+}
+
+test "a process outside every memory cgroup reports null, not zero" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        process("1:cpu:/job\n0::/missing\n", "")?
+        put("/cg/memory.current", "123\n")?
+        assert where_is() == "none"
+        assert sampled()?.ends_with(r#""cgroup_version":null,"cgroup_bytes":null,"cgroup_stat_bytes":null,"cgroup_peak_bytes":null,"cgroup_events":null}"#)
+    }
+}
+
+test "a membership that climbs out of its mount is ignored" {
+    provide { std.sys.MemFs } {
+        process("0::/../app\n", "")?
+        put("/cg/app/memory.current", "1\n")?
+        put("/app/memory.current", "1\n")?
+        assert where_is() == "none"
+    }
+}
+
+test "a process that is gone is an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let gone = try { let _ = sample(42, Option.None, "/proc")?; false } catch { NoProcess { pid } => pid == 42 }
+        assert gone
+    }
+}
+
+test "a peak below the current usage is not usable" {
+    assert usable_peak(.Some(1000), .Some(500)) is .None
+    assert usable_peak(.Some(1000), .Some(0)) is .None
+    assert usable_peak(.Some(1000), .None) is .None
+    assert usable_peak(.Some(1000), .Some(1000)) == .Some(1000)
+}
+
+test "mount paths decode octal escapes only" {
+    assert unescape_mount_path("/a\\040b\\134c") == "/a b\\c"
+    assert unescape_mount_path("/a\\04") == "/a\\04"
+    assert unescape_mount_path("/a\\0489") == "/a\\0489"
+}
+
+test "a path is below its mount root only at a slash" {
+    assert below("/tenant/a", "/tenant") == .Some("a")
+    assert below("/tenant", "/tenant") == .Some("")
+    assert below("/tenants/a", "/tenant") is .None
+    assert below("/a/b", "/") == .Some("a/b")
+}
+
+test "vector registers count once per instruction" {
+    let seen = Vectors {}
+    for line in [
+        "0000000000401000 <main>:",
+        "  401000:\tvaddps %ymm1,%ymm2,%ymm3",
+        "  401004:\tmovaps %xmm0,%xmm1        # 402000 <table+0x10>",
+        "  401008:\tcall   401100 <uses_%zmm1>",
+        "  40100d:\tnop    # %zmm9",
+        "  40100e:\tvpxord %zmm16,%zmm16,%zmm16{%k1}",
+        "  401014:\tbad    %xmm,%xmm1a",
+        "",
+        "Disassembly of section .text:",
+    ] { seen.add(std.bytes.of_str(line).view_of()) }
+    assert seen.instructions == 6
+    assert seen.xmm == 1
+    assert seen.ymm == 1
+    assert seen.zmm == 1
+}
