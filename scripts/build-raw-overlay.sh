@@ -62,7 +62,7 @@ trap 'exit 130' INT TERM
 
 # Archive only committed inputs; never copy a host-linked binary.
 git -C "$REPOSITORY_ROOT" archive "$source_commit" -- \
-  .cargo Cargo.toml Cargo.lock crates "Dockerfile.$overlay" "fly.$overlay.toml" \
+  .cargo Cargo.toml Cargo.lock crates blood scripts/setup-blood.sh "Dockerfile.$overlay" "fly.$overlay.toml" \
   "$entrypoint_source" "${extra_build_inputs[@]}" | tar -x -C "$tmp"
 cp "$tmp/$entrypoint_source" "$tmp/$entrypoint"
 mv "$tmp/Dockerfile.$overlay" "$tmp/Dockerfile"

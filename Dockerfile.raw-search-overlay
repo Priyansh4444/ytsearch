@@ -4,9 +4,13 @@ FROM rust:1.97-bookworm AS builder
 ARG SOURCE_COMMIT
 ENV YTSEARCH_SOURCE_COMMIT=${SOURCE_COMMIT}
 WORKDIR /build
+# Blood, which builds crates/youtube_time, compiles through Clang 16 or newer.
+RUN apt-get update && apt-get install -y --no-install-recommends clang-16
 COPY .cargo ./.cargo
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY blood ./blood
+COPY scripts/setup-blood.sh ./scripts/setup-blood.sh
 RUN cargo build --locked --release -p youtube_raw_search -p youtube_semantic
 
 # Pinned, checksummed embedding model, ONNX Runtime and Qdrant for hybrid search.

@@ -1,0 +1,44 @@
+/// Expected seconds come from GNU `date -u -d ... +%s`, not from this code.
+namespace ytsearch.time
+
+priv fn seconds(text: str) -> Option<i64> { rfc3339_seconds(std.bytes.of_str(text).view_of()) }
+priv fn ms(text: str) -> Option<u32> { duration_ms(std.bytes.of_str(text).view_of()) }
+
+test "date-times with offsets and fractions" {
+    assert seconds("1970-01-01T00:00:00Z") == .Some(0)
+    assert seconds("1969-12-31T23:59:59Z") == .Some(-1)
+    assert seconds("2024-02-29T12:34:56.789Z") == .Some(1709210096)
+    assert seconds("1970-01-01T01:00:00+01:00") == .Some(0)
+    assert seconds("1969-12-31 19:00:00-05:00") == .Some(0)
+    assert seconds("0001-01-01t00:00:00z") == .Some(-62135596800)
+    assert seconds("9999-12-31T23:59:59-23:59") == .Some(253402387139)
+}
+
+test "date-times that are not valid" {
+    for text in [
+        "", "2024-02-30T00:00:00Z", "2023-02-29T00:00:00Z", "1900-02-29T00:00:00Z",
+        "0000-01-01T00:00:00Z", "2024-13-01T00:00:00Z", "2024-01-00T00:00:00Z",
+        "2024-01-01T24:00:00Z", "2024-01-01T00:60:00Z", "2024-01-01T00:00:60Z",
+        "2024-01-01T00:00:00", "2024-01-01T00:00:00.", "2024-01-01T00:00:00.Z",
+        "2024-01-01T00:00:00.123", "2024-01-01T00:00:00+24:00", "2024-01-01T00:00:00+0100",
+        "2024-01-01T00:00:00Zx", "2024-01-01T0x:00:00Z", "2024-01-01T00:00:0éZ",
+    ] {
+        assert seconds(text) == .None
+    }
+}
+
+test "durations" {
+    assert ms("PT1H2M3S") == .Some(3723000)
+    assert ms("PT4M5S") == .Some(245000)
+    assert ms("PT0S") == .Some(0)
+    assert ms("PT4294967S") == .Some(4294967000)
+}
+
+test "durations that are not valid or do not fit" {
+    for text in [
+        "", "P", "PT", "P1D", "PT1", "PTS", "PT1S2M", "PT1M2M", "PT1.5S", "PT4294968S",
+        "PT1193H2M48S", "PT99999999999999999999999S",
+    ] {
+        assert ms(text) == .None
+    }
+}

@@ -1,0 +1,6 @@
+/// Parsers for the two time formats YouTube returns.
+Package {
+    name: "ytsearch.time"
+    src: "."
+    ffi: Ffi { symbols: ["ytsearch_time_*"] }
+}

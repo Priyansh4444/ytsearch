@@ -1,0 +1,12 @@
+/// The C interface Rust links. `out` is written only when the result is true.
+namespace ytsearch.time.abi
+
+@export("ytsearch_time_rfc3339_seconds")
+pub fn rfc3339_seconds(text: [u8], mut out: i64) -> bool {
+    match ytsearch.time.rfc3339_seconds(text) { .Some(n) => { out = n; true }, .None => false }
+}
+
+@export("ytsearch_time_duration_ms")
+pub fn duration_ms(text: [u8], mut out: u32) -> bool {
+    match ytsearch.time.duration_ms(text) { .Some(n) => { out = n; true }, .None => false }
+}

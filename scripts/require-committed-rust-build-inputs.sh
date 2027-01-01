@@ -23,13 +23,13 @@ if [ "$(git -C "$REPOSITORY_ROOT" rev-parse HEAD)" != "$EXPECTED_COMMIT" ]; then
 fi
 
 if ! git -C "$REPOSITORY_ROOT" diff --quiet "$EXPECTED_COMMIT" -- \
-  .cargo Cargo.toml Cargo.lock crates "$@"; then
+  .cargo Cargo.toml Cargo.lock crates blood scripts/setup-blood.sh "$@"; then
   echo "Rust release inputs differ from HEAD; commit them before building an image." >&2
   exit 1
 fi
 
 untracked="$(git -C "$REPOSITORY_ROOT" ls-files --others --exclude-standard -- \
-  .cargo Cargo.toml Cargo.lock crates "$@")"
+  .cargo Cargo.toml Cargo.lock crates blood scripts/setup-blood.sh "$@")"
 if [ -n "$untracked" ]; then
   echo "Rust release inputs contain untracked files; commit them before building an image:" >&2
   printf '%s\n' "$untracked" >&2
