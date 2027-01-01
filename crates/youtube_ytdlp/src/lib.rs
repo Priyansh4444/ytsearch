@@ -228,7 +228,14 @@ impl YtDlpTranscriptSource {
         let audio = staging.join("audio.wav");
         let size = fs::metadata(&audio)
             .map_err(|error| {
-                transcript_error(video_id, format!("yt-dlp audio output missing: {error}"))
+                // yt-dlp succeeds without a file when a filter skips the video.
+                transcript_error(
+                    video_id,
+                    format!(
+                        "yt-dlp skipped the audio: over 12 hours, or over the {max_bytes} bytes \
+                         left in the audio cache ({error})"
+                    ),
+                )
             })?
             .len();
         if size <= 44 || size > max_bytes {

@@ -287,10 +287,12 @@ impl AudioTranscriptSource {
             .unwrap_or(0);
         let model_identity = match &self.config.backend {
             TranscriptionBackend::WhisperCpp { model, .. } => {
+                // Not its modification time: every image build changes that, and
+                // finished chunks must outlive a deploy.
                 let metadata = fs::metadata(model)
                     .await
                     .map_err(|error| failed(video_id, error))?;
-                format!("{}:{:?}", metadata.len(), metadata.modified().ok())
+                format!("{}:", metadata.len())
             }
             TranscriptionBackend::Voxtype => String::new(),
         };
@@ -321,7 +323,8 @@ impl AudioTranscriptSource {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ChunkCheckpoint>(&bytes).ok())
                 .filter(|checkpoint| {
-                    checkpoint.identity == identity
+                    // Older releases appended the model's modification time.
+                    checkpoint.identity.starts_with(&identity)
                         && checkpoint.start_ms == start_ms
                         && checkpoint.end_ms == end_ms
                         && valid_chunk(&checkpoint.segments, start_ms, end_ms)
@@ -791,6 +794,61 @@ echo 'recovered useful speech'
         assert_eq!(std::fs::read_to_string(count).unwrap(), "4");
         assert!(fixture.0.join("cache/video.json").exists());
         assert!(!fixture.0.join("work/video").exists());
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_image_keeps_finished_chunks_and_another_model_does_not() {
+        let fixture = Fixture::new();
+        let count = fixture.0.join("count");
+        let binary = fixture.script(
+            "whisper",
+            &format!(
+                r#"
+echo run >> '{}'
+while [ "$1" != -of ]; do shift; done
+printf '{{"transcription":[{{"offsets":{{"from":0,"to":900}},"text":"speech"}}]}}' > "$2.json"
+"#,
+                count.display()
+            ),
+        );
+        let model = fixture.0.join("model.bin");
+        let mut config = fixture.config();
+        config.backend = TranscriptionBackend::WhisperCpp {
+            binary,
+            model: model.clone(),
+            threads: 2,
+        };
+        // One finished chunk of three, saved as the previous release saved it.
+        let save_first_chunk = |video: &str| {
+            fixture.audio(video);
+            let directory = fixture.0.join("work").join(video);
+            let audio = std::fs::metadata(directory.join("audio.wav")).unwrap();
+            let modified = audio.modified().unwrap().duration_since(UNIX_EPOCH);
+            let checkpoint = ChunkCheckpoint {
+                identity: format!(
+                    "v1:{}:100:{}:70000:5:Some(SystemTime {{ tv_sec: 1, tv_nsec: 0 }})",
+                    serde_json::to_string(&(&config.backend, 30, None::<String>)).unwrap(),
+                    modified.unwrap().as_nanos()
+                ),
+                start_ms: 0,
+                end_ms: 30_000,
+                segments: Vec::new(),
+            };
+            let saved = serde_json::to_vec(&checkpoint).unwrap();
+            std::fs::write(directory.join("0.json"), saved).unwrap();
+        };
+        let runs = || std::fs::read_to_string(&count).unwrap().lines().count();
+        let source = AudioTranscriptSource::with_config(config.clone());
+
+        std::fs::write(&model, "model").unwrap();
+        save_first_chunk("rebuilt");
+        source.transcribe("rebuilt").await.unwrap();
+        assert_eq!(runs(), 2);
+
+        std::fs::write(&model, "another model").unwrap();
+        save_first_chunk("replaced");
+        source.transcribe("replaced").await.unwrap();
+        assert_eq!(runs(), 5);
     }
 
     #[tokio::test]
