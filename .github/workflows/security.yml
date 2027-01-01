@@ -35,7 +35,7 @@ jobs:
           bun-version-file: package.json
       - name: npm dependencies
         run: bun install --frozen-lockfile && bun audit
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-audit
       - name: Rust dependencies
