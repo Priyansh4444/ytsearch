@@ -573,6 +573,45 @@ async fn prepare_records_its_job_after_the_request_is_dropped() {
     assert_eq!(retried.job_id, recorded.job_id);
 }
 
+/// On 2026-12-24 the worker was stopped in the middle of an upload. Its
+/// connection stayed open, so the upload kept the lock and every later
+/// prepare waited out its one-hour timeout.
+#[tokio::test]
+async fn an_upload_that_stops_arriving_releases_the_next_publication_step() {
+    let mut fixture = fixture();
+    fixture.publication.upload_idle_timeout = Duration::from_millis(50);
+    replace(&fixture.store, "video-n", "stalled", "operation-n");
+    let job = fixture.publication.prepare().await.unwrap();
+    let (generation, manifest) = detached_for_job(&fixture, &job);
+    accept(&fixture.publication, &job, manifest).await;
+    let name = "postings.bin";
+    let bytes = fs::read(generation.join(name)).unwrap();
+    let (mut worker, reader) = tokio::io::duplex(bytes.len());
+    worker.write_all(&bytes[..bytes.len() / 2]).await.unwrap();
+
+    let stalled = tokio::time::timeout(
+        Duration::from_secs(20),
+        fixture.publication.upload_file(
+            &job.job_id,
+            name,
+            Some(u64::try_from(bytes.len()).unwrap()),
+            Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+        ),
+    )
+    .await
+    .expect("the upload must not wait for a worker that is gone");
+    assert!(matches!(stalled, Err(IndexStoreError::Unavailable { .. })));
+
+    let resumed = tokio::time::timeout(Duration::from_secs(20), fixture.publication.prepare())
+        .await
+        .expect("prepare must get the lock back")
+        .unwrap();
+    assert_eq!(resumed.job_id, job.job_id);
+    assert!(!resumed.completed_files.contains(name));
+    upload(&fixture.publication, &job, &generation, name).await;
+    drop(worker);
+}
+
 #[tokio::test]
 async fn compatibility_manifest_and_names_fail_closed_and_are_idempotent() {
     let fixture = fixture();

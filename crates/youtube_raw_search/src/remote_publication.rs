@@ -11,6 +11,7 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::io::AsyncWriteExt;
 use youtube_index_store::{
@@ -37,6 +38,10 @@ const MAX_GENERATION_FILE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const MAX_GENERATION_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MIN_FREE_AFTER_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const UPLOAD_BUFFER_BYTES: usize = 256 * 1024;
+/// A worker that stops in the middle of an upload may never close its
+/// connection, and the upload holds the lock every other publication step
+/// needs. From 2026-12-24 that blocked every publication for eight days.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const UPLOAD_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
 // Jobs persisted by a reader that published schema 6, 7 or 8 stay readable, so
 // a restart can retire them instead of failing to load its state. Each older
@@ -66,6 +71,7 @@ pub(crate) struct RemotePublication {
     compatibility: GenerationCompatibility,
     root: PathBuf,
     operation: Arc<tokio::sync::Mutex<()>>,
+    upload_idle_timeout: Duration,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -108,6 +114,7 @@ impl RemotePublication {
             compatibility,
             root,
             operation: Arc::new(tokio::sync::Mutex::new(())),
+            upload_idle_timeout: UPLOAD_IDLE_TIMEOUT,
         };
         if publication.state_path().exists() {
             let job = publication.load_job()?;
@@ -344,7 +351,14 @@ impl RemotePublication {
                 output,
             ))
         };
-        let result = receive_verified_body(allowlisted_name, &expected, body, output).await;
+        let result = receive_verified_body(
+            allowlisted_name,
+            &expected,
+            body,
+            output,
+            self.upload_idle_timeout,
+        )
+        .await;
         if let Err(error) = result {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(error);
@@ -809,11 +823,17 @@ async fn receive_verified_body(
     expected: &GenerationFile,
     mut body: Body,
     mut output: Option<tokio::io::BufWriter<tokio::fs::File>>,
+    idle_timeout: Duration,
 ) -> Result<(), IndexStoreError> {
     let mut received = 0_u64;
     let mut reclaimed_through = 0_u64;
     let mut hasher = blake3::Hasher::new();
-    while let Some(frame) = body.frame().await {
+    while let Some(frame) = tokio::time::timeout(idle_timeout, body.frame())
+        .await
+        .map_err(|_| {
+            IndexStoreError::unavailable(BACKEND, format!("{file_name} upload stopped arriving"))
+        })?
+    {
         let frame = frame.map_err(|error| IndexStoreError::unavailable(BACKEND, error))?;
         let Ok(chunk) = frame.into_data() else {
             continue;
