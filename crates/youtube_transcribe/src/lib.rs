@@ -260,10 +260,9 @@ impl AudioTranscriptSource {
             .map_err(|error| failed(video_id, error))?;
         let audio = directory.join("audio.wav");
         if !holds_a_recording(&audio).await {
-            let available_bytes = MAX_AUDIO_BYTES.saturating_sub(
-                audio_cache_bytes(&self.config.cache_dir)
-                    .map_err(|error| failed(video_id, error))?,
-            );
+            let available_bytes = self
+                .available_audio_bytes()
+                .map_err(|error| failed(video_id, error))?;
             if available_bytes < MIN_AUDIO_BYTES {
                 return Err(failed(
                     video_id,
@@ -377,6 +376,24 @@ impl AudioTranscriptSource {
             .write_cached_transcript(video_id, &transcript)?;
         let _ = fs::remove_dir_all(directory).await;
         Ok(transcript)
+    }
+
+    /// Room for another recording. Work on a video that has its transcript is
+    /// removed first: a transcript can also come from captions or an import, and
+    /// its recording would hold the space for good.
+    fn available_audio_bytes(&self) -> std::io::Result<u64> {
+        for entry in std::fs::read_dir(&self.config.cache_dir)? {
+            let entry = entry?;
+            let directory = entry.path();
+            let finished = directory.join("audio.wav").exists()
+                && entry.file_name().to_str().is_some_and(|video_id| {
+                    matches!(self.downloader.cached_transcript(video_id), Ok(Some(_)))
+                });
+            if finished {
+                std::fs::remove_dir_all(directory)?;
+            }
+        }
+        audio_cache_bytes(&self.config.cache_dir).map(|bytes| MAX_AUDIO_BYTES.saturating_sub(bytes))
     }
 
     async fn duration(&self, video_id: &str, audio: &Path) -> youtube_ingest::Result<u32> {
@@ -1004,6 +1021,31 @@ printf '{{"transcription":[{{"offsets":{{"from":0,"to":900}},"text":"speech"}}]}
         assert!(!fixture.0.join("cache/silent.json").exists());
         assert!(!fixture.0.join("work/silent").exists());
         assert_eq!(audio_cache_bytes(&fixture.0.join("work")).unwrap(), 0);
+    }
+
+    #[test]
+    fn audio_of_videos_with_a_transcript_makes_room() {
+        let fixture = Fixture::new();
+        for video in ["imported", "unfinished", "damaged"] {
+            fixture.audio(video);
+        }
+        let source = AudioTranscriptSource::with_config(fixture.config());
+        let transcript = [TranscriptSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "words".to_string(),
+        }];
+        source
+            .downloader
+            .write_cached_transcript("imported", &transcript)
+            .unwrap();
+        std::fs::write(fixture.0.join("cache/damaged.json"), "[{").unwrap();
+        let available = source.available_audio_bytes().unwrap();
+        assert_eq!(available, MAX_AUDIO_BYTES - 64_000);
+        let work = fixture.0.join("work");
+        assert!(!work.join("imported").exists());
+        assert!(work.join("unfinished/audio.wav").exists());
+        assert!(work.join("damaged/audio.wav").exists());
     }
 
     #[tokio::test]
