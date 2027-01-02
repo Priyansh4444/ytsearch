@@ -1,4 +1,4 @@
-use super::pair_list::{self, PairList};
+use super::pair_list::PairList;
 use super::*;
 
 const BIGRAM_MAGIC: &[u8; 8] = b"RAWBIG01";
@@ -464,7 +464,7 @@ impl BigramIndex {
 
 pub(super) struct BigramIndexWriter {
     output: ColdWriter,
-    universe: u32,
+    pub(super) universe: u32,
     covered_terms: Vec<u32>,
     metadata: Vec<BigramEntry>,
     previous_key: Option<u64>,
@@ -506,7 +506,15 @@ impl BigramIndexWriter {
         })
     }
 
-    pub(super) fn append(&mut self, key: BigramKey, postings: &[BigramPosting]) -> Result<()> {
+    #[cfg(test)]
+    fn append(&mut self, key: BigramKey, postings: &[BigramPosting]) -> Result<()> {
+        let lines = u32::try_from(postings.len()).expect("few postings");
+        let list = super::pairs::encode_list(postings, self.universe)?;
+        self.append_list(key, &list, lines)
+    }
+
+    /// Adds the list of the next pair, as `blood/pairs` encodes it.
+    pub(super) fn append_list(&mut self, key: BigramKey, list: &[u8], count: u32) -> Result<()> {
         if self
             .previous_key
             .is_some_and(|previous| key.encoded() <= previous)
@@ -515,17 +523,6 @@ impl BigramIndexWriter {
                 "bigram keys must be strictly increasing".to_string(),
             ));
         }
-        let ascends = postings.is_sorted_by(|left, right| left.document < right.document)
-            && postings
-                .iter()
-                .all(|posting| posting.document < self.universe && posting.earliest_end_offset > 0);
-        if !ascends {
-            return Err(Error::InvalidInput(
-                "bigram postings require in-universe increasing identifiers and positive offsets"
-                    .to_string(),
-            ));
-        }
-        let encoded = pair_list::encode(postings, self.universe)?;
         let offset = self
             .output
             .position()
@@ -533,16 +530,14 @@ impl BigramIndexWriter {
             .ok_or_else(|| {
                 Error::Corrupt("bigram output position precedes its postings".to_string())
             })?;
-        self.output.write_all(&encoded)?;
+        self.output.write_all(list)?;
         self.metadata.push(BigramEntry {
             key,
             offset,
-            length: u32::try_from(encoded.len()).map_err(|_| {
+            length: u32::try_from(list.len()).map_err(|_| {
                 Error::InvalidInput("one bigram posting list exceeds 4 GiB".to_string())
             })?,
-            count: u32::try_from(postings.len()).map_err(|_| {
-                Error::InvalidInput("one bigram has more than 4 billion documents".to_string())
-            })?,
+            count,
         });
         self.previous_key = Some(key.encoded());
         Ok(())
@@ -905,7 +900,7 @@ mod tests {
                 earliest_end_offset: 2,
             },
             BigramPosting {
-                document: 4,
+                document: 3,
                 earliest_end_offset: 3,
             },
         ];

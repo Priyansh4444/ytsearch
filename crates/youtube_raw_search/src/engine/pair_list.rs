@@ -13,6 +13,8 @@
 //! - the index and end (32 bits each) of every posting whose field has all end
 //!   bits set, because its end does not fit.
 //!
+//! `blood/pairs` writes these lists, and this module reads them.
+//!
 //! A search looks up the lines it already matched, in order. Counting the clear
 //! bits of a word passes 64 bits of IDs that end before the next wanted line
 //! without reading them, and the field of any posting is at a known place.
@@ -249,87 +251,9 @@ fn field_bits(len: u32, low_bits: u32, end_bits: u32) -> u64 {
     u64::from(len).saturating_mul(low_bits.saturating_add(end_bits).into())
 }
 
-/// Whether an end is too large for `end_bits`.
-fn is_listed(end: u32, end_bits: u32) -> bool {
-    u64::from(end.saturating_sub(1)) >= mask(end_bits)
-}
-
-/// The width that makes the list shortest.
-fn best_end_bits(postings: &[BigramPosting]) -> u32 {
-    let size = |end_bits: u32| {
-        let listed = postings
-            .iter()
-            .filter(|posting| is_listed(posting.earliest_end_offset, end_bits))
-            .count();
-        postings
-            .len()
-            .saturating_mul(widen(end_bits))
-            .saturating_add(listed.saturating_mul(LISTED_BYTES * 8))
-    };
-    (0..=MAX_END_BITS)
-        .min_by_key(|end_bits| size(*end_bits))
-        .unwrap_or(MAX_END_BITS)
-}
-
-/// Encodes a list that `PairList::new` opens with the same `universe`. The
-/// caller has checked that IDs ascend inside it and that no end is zero.
-pub(super) fn encode(postings: &[BigramPosting], universe: u32) -> Result<Vec<u8>> {
-    let len = u32::try_from(postings.len())
-        .ok()
-        .filter(|len| *len > 0)
-        .ok_or_else(|| {
-            Error::InvalidInput("a pair list needs 1 to 4 billion postings".to_string())
-        })?;
-    let (low_bits, end_bits) = (low_bits(universe, len), best_end_bits(postings));
-    let mut high = BitWriter::with_bits(high_bits(universe, len, low_bits))?;
-    let mut fields = BitWriter::with_bits(field_bits(len, low_bits, end_bits))?;
-    let mut listed = Vec::new();
-    let width = low_bits.saturating_add(end_bits);
-    for (index, posting) in (0_u32..).zip(postings) {
-        let step = u64::from(posting.document >> low_bits);
-        high.write(step.saturating_add(index.into()), 1);
-        let end = if is_listed(posting.earliest_end_offset, end_bits) {
-            listed.extend_from_slice(&index.to_le_bytes());
-            listed.extend_from_slice(&posting.earliest_end_offset.to_le_bytes());
-            mask(end_bits)
-        } else {
-            posting.earliest_end_offset.saturating_sub(1).into()
-        };
-        let field = end << low_bits | u64::from(posting.document) & mask(low_bits);
-        fields.write(u64::from(index).saturating_mul(width.into()), field);
-    }
-    let mut encoded = vec![u8::try_from(end_bits).unwrap_or(u8::MAX)];
-    encoded.append(&mut high.bytes);
-    encoded.append(&mut fields.bytes);
-    encoded.append(&mut listed);
-    Ok(encoded)
-}
-
-/// Zeroed bits of a known length, to set in any order.
-struct BitWriter {
-    bytes: Vec<u8>,
-}
-
-impl BitWriter {
-    fn with_bits(bits: u64) -> Result<Self> {
-        Ok(Self {
-            bytes: vec![0; bytes_for(bits)?],
-        })
-    }
-
-    /// Sets the bits of `number`, which has at most 57, from `bit` on.
-    fn write(&mut self, bit: u64, number: u64) {
-        let start = usize::try_from(bit / 8).unwrap_or(usize::MAX);
-        let shifted = number << (bit % 8);
-        let bytes = self.bytes.get_mut(start..).unwrap_or_default();
-        for (byte, set) in bytes.iter_mut().zip(shifted.to_le_bytes()) {
-            *byte |= set;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::pairs::encode_list;
     use super::*;
 
     fn posting(document: u32, earliest_end_offset: u32) -> BigramPosting {
@@ -380,7 +304,7 @@ mod tests {
             posting(6, 2),
             posting(15, 5_000),
         ];
-        let encoded = encode(&postings, 16).expect("encode");
+        let encoded = encode_list(&postings, 16).expect("encode");
         // Steps 0, 1, 1 and 3, so bits 0, 2, 3 and 6 of 4 + 3.
         let high = 0b0100_1101;
         // Ends less one are 0, 2 and 1, and 3 for listed; low bits are 0 to 3.
@@ -400,7 +324,7 @@ mod tests {
                 }
                 for (clustered, ends) in [(false, 12), (true, 12), (false, 1), (true, 90_000)] {
                     let postings = sample(universe, len, clustered, ends);
-                    let encoded = encode(&postings, universe).expect("encode");
+                    let encoded = encode_list(&postings, universe).expect("encode");
                     let list = PairList::new(&encoded, len, universe).expect("open");
                     let what = format!("{len} of {universe}, clustered {clustered}, ends {ends}");
                     assert_eq!(list.postings().expect("read"), postings, "{what}");
@@ -436,7 +360,7 @@ mod tests {
     fn a_dense_list_and_the_last_id_fit() {
         for universe in [1_u32, 8, 64, 129] {
             let postings = (0..universe).map(|id| posting(id, 1)).collect::<Vec<_>>();
-            let encoded = encode(&postings, universe).expect("encode");
+            let encoded = encode_list(&postings, universe).expect("encode");
             let list = PairList::new(&encoded, universe, universe).expect("open");
             assert_eq!(list.postings().expect("read"), postings);
             assert_eq!(
@@ -451,7 +375,7 @@ mod tests {
     #[test]
     fn damaged_lists_fail_or_stay_in_bounds() {
         let postings = sample(3_000, 200, true, 300);
-        let encoded = encode(&postings, 3_000).expect("encode");
+        let encoded = encode_list(&postings, 3_000).expect("encode");
         let targets = (0..3_000).collect::<Vec<_>>();
         let mut noticed = 0;
         for at in 0..encoded.len() {
