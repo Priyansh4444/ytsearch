@@ -1,0 +1,352 @@
+/// Expected records and bytes are worked out by hand.
+namespace ytsearch.index
+
+priv const WORDS: str = "andbutitsraretheé"
+priv const ENDS: [u32; 6] = [3, 6, 9, 13, 16, 18]
+/// "and" is the common word 0, "its" is 1 and "the" is 2.
+priv const COMMON: [u32; 6] = [0, 4294967295, 1, 4294967295, 2, 4294967295]
+
+/// The records of the words and of the pairs in line 5, from record 1 on.
+priv fn scanned(text: str, field: u32) -> (Vec<u32>, Vec<u32>) {
+    let words = std.bytes.of_str(WORDS)
+    let table: Vec<u32> = Vec.filled(32, 7u32)
+    assert number(words, ENDS, mut table)
+    let records: Vec<u8> = Vec.filled(text.len() / 2 * 12 + 24, 0u8)
+    let pairs: Vec<u8> = Vec.filled(text.len() / 2 * 12 + 12, 0u8)
+    let used: u64 = 12
+    let pairs_used: u64 = 12
+    assert scan(std.bytes.of_str(text), 5, field, words, ENDS, table, COMMON, 3, mut records, mut used, mut pairs, mut pairs_used)
+    (numbers(records[12..used]), numbers(pairs[12..pairs_used]))
+}
+
+priv fn pairs_of(text: str) -> Vec<u32> {
+    let (_, pairs) = scanned(text, 0)
+    move pairs
+}
+
+priv fn numbers(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..bytes.len() / 4 { out.push(std.bytes.load_u32_le(bytes, i * 4)) }
+    move out
+}
+
+priv fn bytes(numbers: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(numbers.len() * 4, 0u8)
+    for i in 0..numbers.len() { std.bytes.store_u32_le_slice(mut out, i * 4, numbers[i]) }
+    move out
+}
+
+test "words are learned once and weigh as much as the texts that have them" {
+    let words: [u8; 48] = [0; 48]
+    let ends: [u32; 24] = [0; 24]
+    let table: [u32; 128] = [0; 128]
+    let marks: [u32; 24] = [0; 24]
+    let weights: [u32; 24] = [0; 24]
+    let count: u64 = 0
+    let tokens: u32 = 0
+    let first = std.bytes.of_str("The cat, the CAT! a")
+    assert learn(first, 1, 1, mut words, mut ends, mut table, mut marks, mut weights, mut count, mut tokens)
+    assert tokens == 5 && count == 3
+    let second = std.bytes.of_str("cat's cat")
+    assert learn(second, 2, 10, mut words, mut ends, mut table, mut marks, mut weights, mut count, mut tokens)
+    assert tokens == 8 && count == 4
+    assert words[0..8].to_vec() == std.bytes.of_str("thecatas")
+    assert ends[0..4].to_vec() == [3u32, 6, 7, 8]
+    assert weights[0..4].to_vec() == [1u32, 11, 1, 10]
+    // A weight stays at the most it can be.
+    assert learn(second, 3, 4294967290, mut words, mut ends, mut table, mut marks, mut weights, mut count, mut tokens)
+    assert weights[1] == 4294967295 && count == 4
+}
+
+test "a text that might not fit is not learned" {
+    let words: [u8; 8] = [0; 8]
+    let ends: [u32; 5] = [0; 5]
+    let table: [u32; 16] = [0; 16]
+    let marks: [u32; 5] = [0; 5]
+    let weights: [u32; 5] = [0; 5]
+    let count: u64 = 0
+    let tokens: u32 = 0
+    let long = std.bytes.of_str("a b c d e")
+    let exact = std.bytes.of_str("a b c d ")
+    assert !learn(long, 1, 1, mut words, mut ends, mut table, mut marks, mut weights, mut count, mut tokens)
+    let small: [u32; 8] = [0; 8]
+    assert !learn(exact, 1, 1, mut words, mut ends, mut small, mut marks, mut weights, mut count, mut tokens)
+    let few: [u32; 4] = [0; 4]
+    assert !learn(exact, 1, 1, mut words, mut few, mut table, mut marks, mut weights, mut count, mut tokens)
+    assert !learn(exact, 1, 1, mut words, mut ends, mut table, mut few, mut weights, mut count, mut tokens)
+    assert !learn(exact, 1, 1, mut words, mut ends, mut table, mut marks, mut few, mut count, mut tokens)
+    assert count == 0 && tokens == 0
+    assert learn(exact, 1, 1, mut words, mut ends, mut table, mut marks, mut weights, mut count, mut tokens)
+    assert count == 4 && tokens == 4
+    assert !learn(exact, 2, 1, mut words, mut ends, mut table, mut marks, mut weights, mut count, mut tokens)
+}
+
+test "a word has its number, its field and its place" {
+    let (line, _) = scanned("ITS, but rare", 0)
+    assert line == [4u32, 5, 0, 2, 5, 1, 6, 5, 2]
+    let (title, _) = scanned("é the--the", 1)
+    assert title == [11u32, 5, 0, 9, 5, 1, 9, 5, 2]
+}
+
+test "neighbours among the common words, with the place of the right one" {
+    // "and the" is 2 and "the and" is 6.
+    assert pairs_of("THE rare and the and") == [2u32, 5, 3, 6, 5, 4]
+    assert pairs_of("the,the--the") == [8u32, 5, 1, 8, 5, 2]
+    assert pairs_of("") == []
+    assert pairs_of("the") == []
+    assert pairs_of("?the?") == []
+    // Bytes from 128 on are letters.
+    assert pairs_of("é the and") == [6u32, 5, 2]
+}
+
+test "one letter words fill the records a text can need" {
+    let words = std.bytes.of_str("a")
+    let ends: [u32; 1] = [1]
+    let common: [u32; 1] = [0]
+    let table: [u32; 4] = [0, 0, 0, 0]
+    assert number(words, ends, mut table)
+    let text = std.bytes.of_str("a a a a a")
+    let records: [u8; 60] = [0; 60]
+    let pairs: [u8; 48] = [0; 48]
+    let used: u64 = 0
+    let pairs_used: u64 = 0
+    assert scan(text, 9, 0, words, ends, table, common, 1, mut records, mut used, mut pairs, mut pairs_used)
+    assert numbers(records) == [0u32, 9, 0, 0, 9, 1, 0, 9, 2, 0, 9, 3, 0, 9, 4]
+    assert numbers(pairs) == [0u32, 9, 1, 0, 9, 2, 0, 9, 3, 0, 9, 4]
+    used = 1
+    pairs_used = 0
+    assert !scan(text, 9, 0, words, ends, table, common, 1, mut records, mut used, mut pairs, mut pairs_used)
+    used = 0
+    pairs_used = 1
+    assert !scan(text, 9, 0, words, ends, table, common, 1, mut records, mut used, mut pairs, mut pairs_used)
+    // A third field, too many common words, and one that was never learned.
+    pairs_used = 0
+    assert !scan(text, 9, 2, words, ends, table, common, 1, mut records, mut used, mut pairs, mut pairs_used)
+    assert !scan(text, 9, 0, words, ends, table, common, 65536, mut records, mut used, mut pairs, mut pairs_used)
+    assert !scan(std.bytes.of_str("b"), 9, 0, words, ends, table, common, 1, mut records, mut used, mut pairs, mut pairs_used)
+}
+
+test "every word of a full table is found" {
+    let words: Vec<u8> = []
+    let ends: Vec<u32> = []
+    let common: Vec<u32> = []
+    for i in 0..1000 {
+        words.append_move(std.bytes.of_str(std.text.show(10000 + i)))
+        ends.push(words.len().to_u32())
+        common.push(i.to_u32())
+    }
+    let table: Vec<u32> = Vec.filled(2048, 0u32)
+    assert number(words, ends, mut table)
+    for i in 0..1000 {
+        let text = std.bytes.of_str("${10000 + i} ${10999 - i}")
+        let records: [u8; 72] = [0; 72]
+        let pairs: [u8; 72] = [0; 72]
+        let used: u64 = 0
+        let pairs_used: u64 = 0
+        assert scan(text, 0, 0, words, ends, table, common, 1000, mut records, mut used, mut pairs, mut pairs_used)
+        assert used == 24 && pairs_used == 12
+        assert std.bytes.load_u32_le(records, 0).to_u64() == i * 2
+        assert std.bytes.load_u32_le(pairs, 0).to_u64() == i * 1000 + 999 - i
+    }
+}
+
+test "words with the same hash are told apart" {
+    let words: [u8; 32] = [0; 32]
+    let ends: [u32; 16] = [0; 16]
+    let table: [u32; 64] = [0; 64]
+    let marks: [u32; 16] = [0; 16]
+    let weights: [u32; 16] = [0; 16]
+    let count: u64 = 0
+    let tokens: u32 = 0
+    let text = std.bytes.of_str("mdktyd zaraar")
+    assert learn(text, 1, 1, mut words, mut ends, mut table, mut marks, mut weights, mut count, mut tokens)
+    assert count == 2
+    let records: [u8; 84] = [0; 84]
+    let pairs: [u8; 72] = [0; 72]
+    let used: u64 = 0
+    let pairs_used: u64 = 0
+    assert scan(text, 0, 0, words[0..12], ends[0..2], table, [0u32, 1], 2, mut records, mut used, mut pairs, mut pairs_used)
+    assert numbers(records[0..used]) == [0u32, 0, 0, 2, 0, 1]
+}
+
+test "word tables that do not fit are refused" {
+    let words = std.bytes.of_str("andthe")
+    let table: [u32; 8] = [0; 8]
+    let three: [u32; 6] = [0; 6]
+    let two: [u32; 4] = [0; 4]
+    assert number(words, [3u32, 6], mut table)
+    assert !number(words, [3u32, 6], mut three)
+    assert !number(words, [3u32, 6], mut two)
+    assert !number(words, [3u32, 3], mut table)
+    assert !number(words, [3u32, 7], mut table)
+    assert !number(words, [3u32, 5], mut table)
+}
+
+test "records are sorted by key and keep their order within one" {
+    let records = bytes([70000u32, 1, 1, 65537, 1, 8, 3, 1, 2, 70000, 2, 3, 0, 9, 4, 3, 2, 5, 4294967294, 0, 6, 3, 2, 7])
+    let spare: Vec<u8> = Vec.filled(records.len(), 0u8)
+    assert sort(mut records, mut spare)
+    assert numbers(records) == [0u32, 9, 4, 3, 1, 2, 3, 2, 5, 3, 2, 7, 65537, 1, 8, 70000, 1, 1, 70000, 2, 3, 4294967294, 0, 6]
+    let empty: [u8; 0] = []
+    assert sort(mut empty, mut spare)
+    let odd: [u8; 13] = [0; 13]
+    assert !sort(mut odd, mut spare)
+    let short: [u8; 11] = [0; 11]
+    assert !sort(mut records, mut short)
+}
+
+test "lists have the documented bytes" {
+    // Pair 7 has four of 16 lines: two low bits, and ends of 1 to 3 in two more.
+    // Line 5 has the pair twice and line 6 three times.
+    let records = bytes([
+        7u32, 0, 1, 7, 5, 3, 7, 5, 9, 7, 6, 8, 7, 6, 2, 7, 6, 4, 7, 15, 5000, 9, 15, 1,
+    ])
+    let lists: Vec<u8> = Vec.filled(8 * 16 + 8, 255u8)
+    let sizes: Vec<u32> = Vec.filled(24, 0u32)
+    let pairs: u64 = 0
+    assert encode_pairs(mut records, 16, mut lists, mut sizes, mut pairs)
+    assert pairs == 2
+    assert sizes[0..6].to_vec() == [7u32, 12, 4, 9, 3, 1]
+    // Steps 0, 1, 1 and 3 set bits 0, 2, 3 and 6. Ends less one are 0, 2 and 1,
+    // and 3 for the listed one.
+    let first: Vec<u8> = [2, 77, 144, 246, 3, 0, 0, 0, 136, 19, 0, 0]
+    assert lists[0..12].to_vec() == first
+    // One line of 16: four low bits, and an end of 1 in one more.
+    let second: Vec<u8> = [1, 1, 15]
+    assert lists[12..15].to_vec() == second
+}
+
+test "of two widths that make a list equally short, the narrower one is used" {
+    // 64 lines, one with an end of 2: a bit each and one listed, or two bits each.
+    let records: Vec<u8> = Vec.filled(64 * 12, 0u8)
+    for i in 0..64 { write(mut records, i * 12, 0, i.to_u32(), if i == 9 { 2u32 } else { 1u32 }) }
+    let lists: Vec<u8> = Vec.filled(64 * 16 + 8, 0u8)
+    let sizes: [u32; 3] = [0; 3]
+    let pairs: u64 = 0
+    assert encode_pairs(mut records, 64, mut lists, mut sizes, mut pairs)
+    assert lists[0] == 1
+    // A width, 127 bits of steps, 64 of fields and the listed line.
+    assert sizes[1] == 1 + 16 + 8 + 8
+}
+
+test "what the builder must never write is refused" {
+    let lists: Vec<u8> = Vec.filled(40, 0u8)
+    let sizes: Vec<u32> = Vec.filled(6, 0u32)
+    let pairs: u64 = 0
+    let good: [u32; 6] = [1, 2, 3, 1, 3, 1]
+    let fine = bytes(good)
+    assert encode_pairs(mut fine, 4, mut lists, mut sizes, mut pairs)
+    // A line out of bounds, pairs and lines that go back, and an end of zero.
+    let outside = bytes(good)
+    assert !encode_pairs(mut outside, 3, mut lists, mut sizes, mut pairs)
+    let unsorted = bytes([2u32, 0, 1, 1, 0, 1])
+    assert !encode_pairs(mut unsorted, 4, mut lists, mut sizes, mut pairs)
+    let backwards = bytes([1u32, 3, 1, 1, 2, 1])
+    assert !encode_pairs(mut backwards, 4, mut lists, mut sizes, mut pairs)
+    let no_end = bytes([1u32, 2, 0])
+    assert !encode_pairs(mut no_end, 4, mut lists, mut sizes, mut pairs)
+    let short: Vec<u8> = Vec.filled(39, 0u8)
+    let again = bytes(good)
+    assert !encode_pairs(mut again, 4, mut short, mut sizes, mut pairs)
+}
+
+test "the longest lists fit the bytes promised for them" {
+    // Ends that do not fit, for one line, a few and many, where IDs are widest.
+    for count in [1u64, 2, 3, 7, 50] {
+        for universe in [50u32, 51, 4294967295] {
+            let records: Vec<u8> = Vec.filled(count * 12, 0u8)
+            for i in 0..count { write(mut records, i * 12, 0, i.to_u32(), 4294967295) }
+            let lists: Vec<u8> = Vec.filled(count * 16 + 8, 0u8)
+            let sizes: Vec<u32> = Vec.filled(count * 3, 0u32)
+            let pairs: u64 = 0
+            assert encode_pairs(mut records, universe, mut lists, mut sizes, mut pairs)
+            assert sizes[1].to_u64() <= count * 16
+        }
+    }
+}
+
+test "word lists have the documented bytes" {
+    // Word 2 is in lines 5, 6 (at 0, 2 and 200) and 306, word 3 in title 0.
+    let records = bytes([4u32, 5, 9, 4, 6, 0, 4, 6, 2, 4, 6, 200, 4, 306, 300, 7, 0, 1])
+    let postings: Vec<u8> = Vec.filled(66, 255u8)
+    let firsts: Vec<u8> = Vec.filled(54, 0u8)
+    let rests: Vec<u8> = Vec.filled(30, 0u8)
+    let sizes: Vec<u32> = Vec.filled(10, 0u32)
+    let lists: u64 = 0
+    assert encode_postings(records, 307, 1, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+    assert lists == 2
+    assert sizes == [4u32, 7, 11, 3, 3, 7, 3, 1, 0, 1]
+    let both: Vec<u8> = [1, 2, 5, 1, 172, 2, 3, 1, 0, 0]
+    assert postings[0..10].to_vec() == both
+    let first: Vec<u8> = [9, 0, 255, 2, 0, 0, 0, 44, 1, 0, 0, 1]
+    assert firsts[0..12].to_vec() == first
+    let rest: Vec<u8> = [2, 198, 1]
+    assert rests[0..3].to_vec() == rest
+    // The last line and title, and buffers a byte short.
+    assert !encode_postings(records, 306, 1, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+    assert !encode_postings(records, 307, 0, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+    assert !encode_postings(records, 307, 1, mut postings[0..65], mut firsts, mut rests, mut sizes, mut lists)
+    assert !encode_postings(records, 307, 1, mut postings, mut firsts[0..53], mut rests, mut sizes, mut lists)
+    assert !encode_postings(records, 307, 1, mut postings, mut firsts, mut rests[0..29], mut sizes, mut lists)
+    assert !encode_postings(records, 307, 1, mut postings, mut firsts, mut rests, mut sizes[0..9], mut lists)
+}
+
+test "one frequency above 255 widens those of its list, last first" {
+    let records: Vec<u8> = Vec.filled(302 * 12, 0u8)
+    for i in 0..300 { write(mut records, i * 12, 0, 3, i.to_u32()) }
+    write(mut records, 3600, 0, 4, 1)
+    write(mut records, 3612, 0, 4, 2)
+    let postings: Vec<u8> = Vec.filled(302 * 11, 0u8)
+    let firsts: Vec<u8> = Vec.filled(302 * 9, 0u8)
+    let rests: Vec<u8> = Vec.filled(302 * 5, 0u8)
+    let sizes: [u32; 5] = [0; 5]
+    let lists: u64 = 0
+    assert encode_postings(records, 5, 0, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+    assert sizes.to_vec() == [0u32, 12, 2, 300, 2]
+    let list: Vec<u8> = [4, 3, 3, 1, 2, 0, 0, 0, 44, 1, 0, 0]
+    assert postings[0..12].to_vec() == list
+}
+
+test "word records out of order are refused" {
+    let postings: [u8; 22] = [0; 22]
+    let firsts: [u8; 18] = [0; 18]
+    let rests: [u8; 10] = [0; 10]
+    let sizes: [u32; 10] = [0; 10]
+    let lists: u64 = 0
+    assert encode_postings(bytes([2u32, 1, 1, 2, 1, 2]), 9, 9, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+    for records in [[2u32, 1, 1, 2, 1, 1], [2u32, 1, 1, 2, 0, 2], [2u32, 1, 1, 0, 1, 1]] {
+        assert !encode_postings(bytes(records), 9, 9, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+    }
+}
+
+test "the longest word lists fit the bytes promised for them" {
+    for count in [1u64, 2, 9] {
+        let records: Vec<u8> = Vec.filled(count * 12, 0u8)
+        for i in 0..count { write(mut records, i * 12, 0, 4294967294 - (count - 1 - i).to_u32() * 268435456, 4294967295) }
+        let postings: Vec<u8> = Vec.filled(count * 11, 0u8)
+        let firsts: Vec<u8> = Vec.filled(count * 9, 0u8)
+        let rests: Vec<u8> = Vec.filled(count * 5, 0u8)
+        let sizes: [u32; 5] = [0; 5]
+        let lists: u64 = 0
+        assert encode_postings(records, 4294967295, 0, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+        assert sizes[2].to_u64() == count * 9
+    }
+}
+
+test "a frequency of 255 takes a byte, and so does a first position of 254" {
+    let records: Vec<u8> = Vec.filled(257 * 12, 0u8)
+    for i in 0..255 { write(mut records, i * 12, 0, 0, 254 + i.to_u32()) }
+    write(mut records, 3060, 0, 1, 255)
+    write(mut records, 3072, 0, 2, 254)
+    let postings: Vec<u8> = Vec.filled(257 * 11, 0u8)
+    let firsts: Vec<u8> = Vec.filled(257 * 9, 0u8)
+    let rests: Vec<u8> = Vec.filled(257 * 5, 0u8)
+    let sizes: [u32; 5] = [0; 5]
+    let lists: u64 = 0
+    assert encode_postings(records, 3, 0, mut postings, mut firsts, mut rests, mut sizes, mut lists)
+    assert sizes.to_vec() == [0u32, 6, 11, 254, 3]
+    let list: Vec<u8> = [1, 1, 0, 1, 1, 255]
+    assert postings[0..6].to_vec() == list
+    let first: Vec<u8> = [254, 255, 254, 1, 0, 0, 0, 255, 0, 0, 0]
+    assert firsts[0..11].to_vec() == first
+}

@@ -513,7 +513,7 @@ impl BigramIndexWriter {
         self.append_list(key, &list, lines)
     }
 
-    /// Adds the list of the next pair, as `blood/pairs` encodes it.
+    /// Adds the list of the next pair, as `blood/index` encodes it.
     pub(super) fn append_list(&mut self, key: BigramKey, list: &[u8], count: u32) -> Result<()> {
         if self
             .previous_key
@@ -600,6 +600,7 @@ fn read_entry(bytes: &[u8], table_start: usize, index: usize) -> Result<BigramEn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::write_varint;
     use std::{fs, fs::OpenOptions, io::Write};
     use tempfile::tempdir;
 
