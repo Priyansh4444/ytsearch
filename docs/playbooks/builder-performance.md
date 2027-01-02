@@ -30,11 +30,11 @@ unless the change is a format revision.
 
 ## Traps
 
-- **A count pass that fully decodes posting shards is not free.** The header
-  needs the term count, and each position file stores one offset per field
-  before its payload. Decoding every shard into owned strings just to learn
-  that count doubled spool reads and was the largest allocation source on a
-  320,000-line release build (2027-01-02).
+- **Read the texts twice, not their words from a spool.** The first pass learns
+  the words and how common each is. The second finds their places in the stored
+  texts, when every word already has its number in the lexicon. A place is then
+  12 bytes, sorting needs no strings, and no header has to be written last
+  except the offsets of positions.
 - **`perf` on this class of VM.** `perf_event_paranoid=2` rejects kernel
   events. Use `cycles:u` and `--user-callchains`. Some guests also report
   `cycles:u` as unsupported; wall time, `/usr/bin/time` CPU and an allocation
@@ -69,3 +69,10 @@ Measured 2027-01-02 on a Fly performance-8x machine with the production base cor
 and mutation store (9.89M lines), two alternating runs each: decoding each
 posting shard once took the posting stage from 67 to 69 s down to 41 to 49 s, and the
 whole build from 303 to 308 s down to 257 to 290 s. All 15 files were the same.
+
+Measured 2027-01-02 on the same machine and data, two alternating runs each, after
+the word lists moved to Blood (`blood/index`): the whole build took 209 s instead
+of 260 to 288 s. Everything from the learned words to the lexicon took 41 s instead
+of 58 to 70 s. The build wrote 5.2 GB instead of 8.0 GB, and needed 4.0 GB of disk at
+most instead of 4.4 GB. All 15 files were the same. Peak memory stayed at about 0.8 GB,
+also when 32 words were read back together instead of 1,024.

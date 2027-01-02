@@ -1,5 +1,6 @@
-/// Turns the records of `scan` into the lists of `pair_list.rs`.
-namespace ytsearch.pairs
+/// Turns records of pairs into the lists of `pair_list.rs`. In these a position
+/// is where the pair ends: the place of its right word.
+namespace ytsearch.index
 
 /// The most bytes a list can take for each of its lines: 98 bits, and less than
 /// three more bytes for a list. A field is stored eight bytes at a time.
@@ -10,53 +11,6 @@ priv const MOST_END_BITS: u64 = 8
 /// A line whose end does not fit its field is listed with that end.
 priv const LISTED_BITS: u64 = 64
 
-@inline(always)
-priv fn bits_of(number: u32) -> u64 { 32 - number.leading_zeros().to_u64() }
-
-/// Sorts records by pair and keeps the order of those with the same pair.
-/// `spare` must be as long as `records`; what it holds after is of no use.
-pub fn sort(mut records: [u8], mut spare: [u8]) -> bool {
-    if records.len() % RECORD_BYTES != 0 || spare.len() < records.len() { return false }
-    let highest: u32 = 0
-    let at: u64 = 0
-    while at < records.len() {
-        highest = highest | std.bytes.load_u32_le(records, at)
-        at = at + RECORD_BYTES
-    }
-    let low = (bits_of(highest) + 1) / 2
-    pass(records, mut spare, 0, low)
-    pass(spare[0..records.len()], mut records, low, low)
-    true
-}
-
-/// Moves records so that `bits` of their pairs from bit `shift` on ascend.
-priv fn pass(from: [u8], mut to: [u8], shift: u64, bits: u64) {
-    let mask = (1u64 << bits) - 1
-    let places: Vec<u64> = Vec.filled(mask + 1, 0u64)
-    let at: u64 = 0
-    while at < from.len() {
-        let digit = (std.bytes.load_u32_le(from, at).to_u64() >> shift) & mask
-        places[digit] = places[digit] + RECORD_BYTES
-        at = at + RECORD_BYTES
-    }
-    let next: u64 = 0
-    for digit in 0..places.len() {
-        let bytes = places[digit]
-        places[digit] = next
-        next = next + bytes
-    }
-    at = 0
-    while at < from.len() {
-        let pair_and_line = std.bytes.load_u64_le(from, at)
-        let digit = (pair_and_line >> shift) & mask
-        let place = places[digit]
-        std.bytes.store_u64_le_slice(mut to, place, pair_and_line)
-        std.bytes.store_u32_le_slice(mut to, place + 8, std.bytes.load_u32_le(from, at + 8))
-        places[digit] = place + RECORD_BYTES
-        at = at + RECORD_BYTES
-    }
-}
-
 /// Writes a list for every pair of the sorted `records` to `lists`, one after
 /// another, and three numbers for each to `sizes`: the pair, the bytes of its
 /// list and its lines. A line that has a pair more than once keeps the smallest
@@ -64,7 +18,7 @@ priv fn pass(from: [u8], mut to: [u8], shift: u64, bits: u64) {
 ///
 /// False if the records are not sorted, a line is not below `universe`, an end
 /// is zero, `lists` is too short for any lists of this many records, or `sizes` for these.
-pub fn encode(mut records: [u8], universe: u32, mut lists: [u8], mut sizes: [u32], mut pairs: u64) -> bool {
+pub fn encode_pairs(mut records: [u8], universe: u32, mut lists: [u8], mut sizes: [u32], mut pairs: u64) -> bool {
     pairs = 0
     let count = records.len() / RECORD_BYTES
     if records.len() % RECORD_BYTES != 0 { return false }

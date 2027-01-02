@@ -108,7 +108,7 @@ Measured 2027-01-01 on a Fly performance-4x machine, moving loops to Blood 0.0.3
 Measured 2027-01-02 on a Fly performance-8x machine, building a generation from the
 base corpus and the production mutation store (9.89M lines), three runs each:
 
-- Writing the pair indexes in `blood/pairs` took 16 to 18 s instead of 71 to 74 s,
+- Writing the pair indexes in Blood (now `blood/index`) took 16 to 18 s instead of 71 to 74 s,
   and the whole build about 259 s instead of 306 s (two pairs of runs in a fair
   order). Every file was byte for byte the same. The build writes 7.8 GB instead
   of 11.4 GB. Peak memory did not change; another stage sets it.

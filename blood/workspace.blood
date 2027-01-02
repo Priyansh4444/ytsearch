@@ -1,4 +1,4 @@
 Workspace {
-    members: ["moments", "pairs", "profile", "time"]
+    members: ["index", "moments", "profile", "time"]
     toolchain: "0.0.30"
 }

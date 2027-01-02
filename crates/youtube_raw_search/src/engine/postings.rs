@@ -20,7 +20,7 @@
 use super::{EngineInner, IndexedField, TermEntry, byte_column, token_position_multiplier};
 use crate::{
     Error, Result,
-    format::{MappedFile, POSTINGS_MAGIC, read_varint, widen, write_varint},
+    format::{MappedFile, POSTINGS_MAGIC, read_varint, widen},
 };
 use std::path::Path;
 
@@ -157,7 +157,7 @@ impl EngineInner {
 }
 
 impl<'a> PostingList<'a> {
-    fn new(
+    pub(super) fn new(
         bytes: &'a [u8],
         first_positions: &'a [u8],
         len: u32,
@@ -483,40 +483,10 @@ impl PostingCursor<'_> {
     }
 }
 
-/// Encodes ascending `(ID, frequency)` postings.
-pub(super) fn encode_postings(
-    postings: impl ExactSizeIterator<Item = (u32, u32)> + Clone,
-) -> Vec<u8> {
-    if postings.len() == 0 {
-        return Vec::new();
-    }
-    let repeated = postings.clone().map(|(_, frequency)| frequency);
-    let repeated = repeated.filter(|frequency| *frequency != 1);
-    let wide = repeated.clone().any(|frequency| frequency > 0xff);
-    let mut flags = vec![0_u8; postings.len().div_ceil(8)];
-    let mut distances = Vec::with_capacity(postings.len());
-    let mut previous = 0;
-    for (index, (id, frequency)) in postings.enumerate() {
-        if let Some(flags) = flags.get_mut(index / 8) {
-            *flags |= u8::from(frequency != 1) << (index % 8);
-        }
-        write_varint(id.saturating_sub(previous), &mut distances);
-        previous = id;
-    }
-    let mut encoded = vec![if wide { WIDE } else { NARROW }];
-    encoded.append(&mut flags);
-    encoded.append(&mut distances);
-    for frequency in repeated.collect::<Vec<_>>().into_iter().rev() {
-        let bytes = frequency.to_le_bytes();
-        let width = if wide { bytes.len() } else { 1 };
-        encoded.extend(bytes.into_iter().take(width));
-    }
-    encoded
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::write_varint;
 
     /// `(ID, frequency, first position)` of every posting.
     fn decode(list: PostingList<'_>) -> Result<Vec<(u32, u32, u32)>> {
@@ -526,6 +496,35 @@ mod tests {
             postings.push((id, cursor.frequency()?, cursor.first_position()?));
         }
         Ok(postings)
+    }
+
+    /// Ascending `(ID, frequency)` postings, as the module describes them.
+    fn encode_postings(postings: impl ExactSizeIterator<Item = (u32, u32)> + Clone) -> Vec<u8> {
+        if postings.len() == 0 {
+            return Vec::new();
+        }
+        let repeated = postings.clone().map(|(_, frequency)| frequency);
+        let repeated = repeated.filter(|frequency| *frequency != 1);
+        let wide = repeated.clone().any(|frequency| frequency > 0xff);
+        let mut flags = vec![0_u8; postings.len().div_ceil(8)];
+        let mut distances = Vec::with_capacity(postings.len());
+        let mut previous = 0;
+        for (index, (id, frequency)) in postings.enumerate() {
+            if let Some(flags) = flags.get_mut(index / 8) {
+                *flags |= u8::from(frequency != 1) << (index % 8);
+            }
+            write_varint(id.saturating_sub(previous), &mut distances);
+            previous = id;
+        }
+        let mut encoded = vec![if wide { WIDE } else { NARROW }];
+        encoded.append(&mut flags);
+        encoded.append(&mut distances);
+        for frequency in repeated.collect::<Vec<_>>().into_iter().rev() {
+            let bytes = frequency.to_le_bytes();
+            let width = if wide { bytes.len() } else { 1 };
+            encoded.extend(bytes.into_iter().take(width));
+        }
+        encoded
     }
 
     /// The two streams of a list in the layout of schemas 6 to 9, or in today's.

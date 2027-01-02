@@ -1,0 +1,149 @@
+/// Turns records of words into the posting and position lists of `postings.rs`
+/// and `positions.rs`.
+namespace ytsearch.index
+
+/// The most bytes that the three lists of a word can take for each record. A
+/// posting has a byte of its own, a distance, a frequency and a share of the
+/// flags; a first position has a byte and, if large, eight more; any other
+/// position has a varint.
+pub const POSTING_BYTES: u64 = 11
+pub const FIRST_BYTES: u64 = 9
+pub const REST_BYTES: u64 = 5
+/// Key, bytes of postings, first and other positions, and lines of a list.
+pub const POSTING_SIZES: u64 = 5
+/// Stands for a first position that is listed after the bytes.
+priv const LISTED: u32 = 255
+
+@inline(always)
+priv fn varint(mut out: [u8], at: u64, number: u32) -> u64 {
+    let rest = number
+    let next = at
+    while rest >= 128 {
+        out[next] = (rest & 127).to_u8() | 128
+        rest = rest >> 7
+        next = next + 1
+    }
+    out[next] = rest.to_u8()
+    next + 1
+}
+
+/// Writes the lists of every key of the sorted `records`, each after the one of
+/// the key before, and five numbers for each key to `sizes`. Lines are below
+/// `lines`, and those of titles below `titles`.
+///
+/// False if the records are not sorted, a line is out of bounds, positions do
+/// not ascend in a line, or an output might be too short.
+pub fn encode_postings(
+    records: [u8],
+    lines: u32,
+    titles: u32,
+    mut postings: [u8],
+    mut firsts: [u8],
+    mut rests: [u8],
+    mut sizes: [u32],
+    mut lists: u64,
+) -> bool {
+    lists = 0
+    let count = records.len() / RECORD_BYTES
+    if records.len() % RECORD_BYTES != 0 || postings.len() / POSTING_BYTES < count { return false }
+    if firsts.len() / FIRST_BYTES < count || rests.len() / REST_BYTES < count { return false }
+    let at: u64 = 0
+    let posting: u64 = 0
+    let first: u64 = 0
+    let rest: u64 = 0
+    while at < records.len() {
+        let key = std.bytes.load_u32_le(records, at)
+        let size = lists * POSTING_SIZES
+        if sizes.len() < size + POSTING_SIZES || (lists > 0 && sizes[size - POSTING_SIZES] >= key) { return false }
+        let universe = if key % 2 == 0 { lines } else { titles }
+
+        // Measures the list.
+        let next = at
+        let held: u64 = 0
+        let repeated: u64 = 0
+        let times: u64 = 0
+        let most_times: u64 = 1
+        let last: u32 = 0
+        let last_position: u32 = 0
+        while next < records.len() && std.bytes.load_u32_le(records, next) == key {
+            let line = std.bytes.load_u32_le(records, next + 4)
+            let position = std.bytes.load_u32_le(records, next + 8)
+            if held > 0 && line == last {
+                if position <= last_position { return false }
+                times = times + 1
+                if times == 2 { repeated = repeated + 1 }
+                if times > most_times { most_times = times }
+            } else {
+                if line >= universe || (held > 0 && line < last) { return false }
+                held = held + 1
+                times = 1
+            }
+            last = line
+            last_position = position
+            next = next + RECORD_BYTES
+        }
+
+        // A frequency has one byte, or four if any needs more.
+        let wide = most_times > 255
+        postings[posting] = if wide { 4u8 } else { 1u8 }
+        let flags = posting + 1
+        let to = flags + (held + 7) / 8
+        for i in flags..to { postings[i] = 0 }
+        let rest_start = rest
+        let listed = first + held
+        let previous: u32 = 0
+        let index: u64 = 0
+        let i = at
+        while i < next {
+            let line = std.bytes.load_u32_le(records, i + 4)
+            let position = std.bytes.load_u32_le(records, i + 8)
+            to = varint(mut postings, to, line - previous)
+            previous = line
+            if position < LISTED {
+                firsts[first + index] = position.to_u8()
+            } else {
+                firsts[first + index] = LISTED.to_u8()
+                std.bytes.store_u32_le_slice(mut firsts, listed, index.to_u32())
+                std.bytes.store_u32_le_slice(mut firsts, listed + 4, position)
+                listed = listed + 8
+            }
+            i = i + RECORD_BYTES
+            if i < next && std.bytes.load_u32_le(records, i + 4) == line {
+                postings[flags + index / 8] = postings[flags + index / 8] | (1u8 << (index % 8).to_u8())
+                while i < next && std.bytes.load_u32_le(records, i + 4) == line {
+                    let after = std.bytes.load_u32_le(records, i + 8)
+                    rest = varint(mut rests, rest, after - position)
+                    position = after
+                    i = i + RECORD_BYTES
+                }
+            }
+            index = index + 1
+        }
+        // The frequencies above one, last line first.
+        while repeated > 0 && i > at {
+            let end = i
+            let line = std.bytes.load_u32_le(records, i - RECORD_BYTES + 4)
+            while i > at && std.bytes.load_u32_le(records, i - RECORD_BYTES + 4) == line { i = i - RECORD_BYTES }
+            let frequency = (end - i) / RECORD_BYTES
+            if frequency == 1 { continue }
+            repeated = repeated - 1
+            if wide {
+                std.bytes.store_u32_le_slice(mut postings, to, frequency.to_u32())
+                to = to + 4
+            } else {
+                postings[to] = frequency.to_u8()
+                to = to + 1
+            }
+        }
+        sizes[size] = key
+        sizes[size + 1] = (to - posting).to_u32()
+        sizes[size + 2] = (listed - first).to_u32()
+        sizes[size + 3] = (rest - rest_start).to_u32()
+        sizes[size + 4] = held.to_u32()
+        lists = lists + 1
+        posting = to
+        first = listed
+        at = next
+    }
+    true
+}

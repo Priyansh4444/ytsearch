@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 mod metrics;
 
-use metrics::{PublicationIoMeasurement, WriterClass, record_reader, record_seek, record_writer};
+use metrics::{PublicationIoMeasurement, record_reader, record_seek, record_writer};
 
 const DEFAULT_RECLAIM_BYTES: u64 = 8 * 1024 * 1024;
 static RETAIN_PAGE_CACHE: AtomicBool = AtomicBool::new(false);
@@ -88,24 +88,14 @@ pub(crate) struct ColdWriter {
     position: u64,
     high_watermark: u64,
     advised_through: u64,
-    class: WriterClass,
 }
 
 impl ColdWriter {
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
-        Self::create_classified(path, DEFAULT_RECLAIM_BYTES, WriterClass::General)
+        Self::create_with_reclaim_bytes(path, DEFAULT_RECLAIM_BYTES)
     }
 
-    #[cfg(test)]
     fn create_with_reclaim_bytes(path: &Path, reclaim_bytes: u64) -> io::Result<Self> {
-        Self::create_classified(path, reclaim_bytes, WriterClass::General)
-    }
-
-    pub(crate) fn create_posting_shard(path: &Path) -> io::Result<Self> {
-        Self::create_classified(path, 1024 * 1024, WriterClass::PostingShard)
-    }
-
-    fn create_classified(path: &Path, reclaim_bytes: u64, class: WriterClass) -> io::Result<Self> {
         if reclaim_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -119,7 +109,6 @@ impl ColdWriter {
             position: 0,
             high_watermark: 0,
             advised_through: 0,
-            class,
         })
     }
 
@@ -149,13 +138,7 @@ impl ColdWriter {
             self.advised_through = self.high_watermark;
         }
         let advise_elapsed = advise_started.elapsed();
-        record_writer(
-            self.class,
-            advise_bytes,
-            flush_elapsed,
-            sync_elapsed,
-            advise_elapsed,
-        );
+        record_writer(advise_bytes, flush_elapsed, sync_elapsed, advise_elapsed);
         self.bytes_since_reclaim = 0;
         Ok(())
     }
@@ -190,7 +173,7 @@ impl Seek for ColdWriter {
         let flush_elapsed = flush_started.elapsed();
         let seek_started = Instant::now();
         let position = self.output.seek(position)?;
-        record_seek(self.class, flush_elapsed, seek_started.elapsed());
+        record_seek(flush_elapsed, seek_started.elapsed());
         self.position = position;
         Ok(position)
     }

@@ -1,0 +1,127 @@
+/// A record is a key, a line and a position in that line, each a 32-bit
+/// little-endian number. `scan` writes them line by line, and `sort` brings
+/// those with the same key together.
+///
+/// The key of a word is twice its number, plus one in a title. Some words are
+/// common and have a second number among those. The key of two common words next
+/// to each other is `left * common words + right`. Words are numbered in byte
+/// order, so keys sort by their words.
+namespace ytsearch.index
+
+pub const RECORD_BYTES: u64 = 12
+/// More common words than this would need pair keys over 32 bits.
+pub const MOST_COMMON: u32 = 65535
+
+@inline(always)
+priv fn write(mut records: [u8], at: u64, key: u32, line: u32, position: u32) {
+    std.bytes.store_u32_le_slice(mut records, at, key)
+    std.bytes.store_u32_le_slice(mut records, at + 4, line)
+    std.bytes.store_u32_le_slice(mut records, at + 8, position)
+}
+
+@inline(always)
+priv fn bits_of(number: u32) -> u64 { 32 - number.leading_zeros().to_u64() }
+
+/// Whether `records` has room for `more` of them from byte `used` on.
+priv fn has_room(records: [u8], used: u64, more: u64) -> bool {
+    used <= records.len() && (records.len() - used) / RECORD_BYTES >= more
+}
+
+/// Writes a record for every word of `text` to `records`, and one for every two
+/// common words next to each other to `pairs`, whose position is that of the
+/// right word. `field` is 1 for a title and 0 for a line. `common` has for every
+/// word its number among the `common_words`, or `NO_WORD`.
+///
+/// False if an output might be too short, the parts do not fit together, or the
+/// text has a word that was never learned.
+pub fn scan(
+    text: [u8],
+    line: u32,
+    field: u32,
+    words: [u8],
+    ends: [u32],
+    table: [u32],
+    common: [u32],
+    common_words: u32,
+    mut records: [u8],
+    mut used: u64,
+    mut pairs: [u8],
+    mut pairs_used: u64,
+) -> bool {
+    if !fits(table, ends.len()) || text.len() > std.u32.MAX.to_u64() { return false }
+    if field > 1 || common.len() != ends.len() || common_words > MOST_COMMON { return false }
+    if !has_room(records, used, text.len() / 2 + 1) || !has_room(pairs, pairs_used, text.len() / 2) { return false }
+    let at: u64 = 0
+    let position: u32 = 0
+    let left = NO_WORD
+    while at < text.len() {
+        let byte = FOLDED[text[at].to_u64()]
+        if byte == 0 {
+            at = at + 1
+            continue
+        }
+        let start = at
+        let hash: u32 = 0
+        while byte != 0 {
+            hash = mix(hash, byte)
+            at = at + 1
+            byte = if at < text.len() { FOLDED[text[at].to_u64()] } else { 0u8 }
+        }
+        let word = find(text, start, at, hash, words, ends, table)
+        if word == NO_WORD { return false }
+        write(mut records, used, word * 2 + field, line, position)
+        used = used + RECORD_BYTES
+        let right = common[word.to_u64()]
+        if left < common_words && right < common_words {
+            write(mut pairs, pairs_used, left * common_words + right, line, position)
+            pairs_used = pairs_used + RECORD_BYTES
+        }
+        left = right
+        position = position + 1
+    }
+    true
+}
+
+/// Sorts records by key and keeps the order of those with the same key.
+/// `spare` must be as long as `records`; what it holds after is of no use.
+pub fn sort(mut records: [u8], mut spare: [u8]) -> bool {
+    if records.len() % RECORD_BYTES != 0 || spare.len() < records.len() { return false }
+    let highest: u32 = 0
+    let at: u64 = 0
+    while at < records.len() {
+        highest = highest | std.bytes.load_u32_le(records, at)
+        at = at + RECORD_BYTES
+    }
+    let low = (bits_of(highest) + 1) / 2
+    pass(records, mut spare, 0, low)
+    pass(spare[0..records.len()], mut records, low, low)
+    true
+}
+
+/// Moves records so that `bits` of their keys from bit `shift` on ascend.
+priv fn pass(from: [u8], mut to: [u8], shift: u64, bits: u64) {
+    let mask = (1u64 << bits) - 1
+    let places: Vec<u64> = Vec.filled(mask + 1, 0u64)
+    let at: u64 = 0
+    while at < from.len() {
+        let digit = (std.bytes.load_u32_le(from, at).to_u64() >> shift) & mask
+        places[digit] = places[digit] + RECORD_BYTES
+        at = at + RECORD_BYTES
+    }
+    let next: u64 = 0
+    for digit in 0..places.len() {
+        let bytes = places[digit]
+        places[digit] = next
+        next = next + bytes
+    }
+    at = 0
+    while at < from.len() {
+        let key_and_line = std.bytes.load_u64_le(from, at)
+        let digit = (key_and_line >> shift) & mask
+        let place = places[digit]
+        std.bytes.store_u64_le_slice(mut to, place, key_and_line)
+        std.bytes.store_u32_le_slice(mut to, place + 8, std.bytes.load_u32_le(from, at + 8))
+        places[digit] = place + RECORD_BYTES
+        at = at + RECORD_BYTES
+    }
+}

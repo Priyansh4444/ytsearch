@@ -1,7 +1,8 @@
-use super::byte_column;
 use super::document_store::{DocumentStoreWriter, Line, for_each_text};
-use super::pairs::{CommonWords, PairCollector};
-use super::postings::encode_postings;
+use super::pairs::{pair_runs, write_pairs};
+use super::record_runs::HELD_RECORDS;
+use super::vocabulary::{Terms, Vocabulary};
+use super::word_lists::{List, create_with_header, word_runs, write_word_lists};
 use super::*;
 use serde_json::Map;
 
@@ -26,49 +27,8 @@ fn bigram_document_minimum() -> u32 {
     BIGRAM_DOCUMENT_MINIMUM.get()
 }
 
-#[derive(Default)]
-struct TermBuild {
-    text: Vec<BuildPosting>,
-    title: Vec<BuildPosting>,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct BuildPosting {
-    id: u32,
-    position_offset: u32,
-    position_length: u16,
-    frequency: u16,
-}
-
-struct TokenBuild {
-    frequency: u16,
-    first_position: u32,
-    tail: Option<u32>,
-}
-
-struct PositionNode {
-    position: u32,
-    previous: Option<u32>,
-}
-
-struct TokenCounts {
-    terms: HashMap<String, TokenBuild>,
-    tails: Vec<PositionNode>,
-}
-
-struct PositionSpoolWriter {
-    output: ColdWriter,
-    position: u32,
-    scratch: Vec<u8>,
-}
-
 struct SpoolDirectory {
     path: PathBuf,
-}
-
-struct ShardSpoolWriter {
-    directory: PathBuf,
-    outputs: Vec<Option<ColdWriter>>,
 }
 
 impl SpoolDirectory {
@@ -93,129 +53,6 @@ impl Drop for SpoolDirectory {
             tracing::warn!(path = %self.path.display(), %error, "failed to clean build spool");
         }
     }
-}
-
-impl ShardSpoolWriter {
-    fn create(directory: &Path) -> Result<Self> {
-        Ok(Self {
-            directory: directory.to_path_buf(),
-            outputs: (0..POSTING_SHARDS).map(|_| None).collect(),
-        })
-    }
-
-    fn append_posting(
-        &mut self,
-        term: &str,
-        posting: BuildPosting,
-        field: IndexedField,
-    ) -> Result<()> {
-        let shard = usize::from(term.as_bytes()[0]);
-        if self.outputs[shard].is_none() {
-            self.outputs[shard] = Some(ColdWriter::create_posting_shard(
-                &self.directory.join(format!("{shard:03}.bin")),
-            )?);
-        }
-        write_spool_posting(
-            self.outputs[shard].as_mut().expect("posting shard exists"),
-            term.as_bytes(),
-            posting,
-            field,
-        )
-    }
-
-    fn finish(self) -> Result<()> {
-        for output in self.outputs.into_iter().flatten() {
-            output.finish()?;
-        }
-        Ok(())
-    }
-}
-
-impl PositionSpoolWriter {
-    fn create(path: &Path) -> Result<Self> {
-        Ok(Self {
-            output: create_with_header(path, POSITION_SPOOL_MAGIC, 0)?,
-            position: 0,
-            scratch: Vec::new(),
-        })
-    }
-
-    fn append(&mut self, positions: &[u32]) -> Result<(u32, u16, u16)> {
-        let frequency = u16::try_from(positions.len()).map_err(|_| {
-            Error::InvalidInput("one term occurs more than 65,535 times in a field".to_string())
-        })?;
-        if frequency == 0 {
-            return Err(Error::InvalidInput(
-                "a positional posting must not be empty".to_string(),
-            ));
-        }
-        self.scratch.clear();
-        write_varint(positions[0], &mut self.scratch);
-        write_remaining_positions(positions, &mut self.scratch)?;
-        let length = u16::try_from(self.scratch.len()).map_err(|_| {
-            Error::InvalidInput("one encoded position list exceeds 65,535 bytes".to_string())
-        })?;
-        let offset = self.position;
-        self.output.write_all(&self.scratch)?;
-        self.position = self
-            .position
-            .checked_add(u32::from(length))
-            .ok_or_else(|| Error::InvalidInput("position spool exceeds 4 GiB".to_string()))?;
-        Ok((offset, length, frequency))
-    }
-
-    fn finish(self) -> Result<()> {
-        self.output.finish()?;
-        Ok(())
-    }
-}
-
-impl TokenBuild {
-    fn write_positions(&self, tails: &[PositionNode], output: &mut Vec<u32>) -> Result<()> {
-        output.clear();
-        output.push(self.first_position);
-        let mut tail = self.tail;
-        while let Some(index) = tail {
-            let node = tails.get(index as usize).ok_or_else(|| {
-                Error::Corrupt("token position chain is out of bounds".to_string())
-            })?;
-            output.push(node.position);
-            tail = node.previous;
-        }
-        output[1..].reverse();
-        if output.len() != usize::from(self.frequency) {
-            return Err(Error::Corrupt(
-                "token frequency does not match its positions".to_string(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn append_token_postings(
-    postings: &mut ShardSpoolWriter,
-    counts: TokenCounts,
-    id: u32,
-    field: IndexedField,
-    spool: &mut PositionSpoolWriter,
-    position_scratch: &mut Vec<u32>,
-) -> Result<()> {
-    let TokenCounts {
-        terms: counts,
-        tails,
-    } = counts;
-    for (term, token) in counts {
-        token.write_positions(&tails, position_scratch)?;
-        let (position_offset, position_length, frequency) = spool.append(position_scratch)?;
-        let posting = BuildPosting {
-            id,
-            position_offset,
-            position_length,
-            frequency,
-        };
-        postings.append_posting(&term, posting, field)?;
-    }
-    Ok(())
 }
 
 pub fn build_index(
@@ -258,12 +95,7 @@ where
     fs::create_dir_all(index_path)?;
 
     let mut document_store = DocumentStoreWriter::create(index_path)?;
-    let position_spool_path = index_path.join(POSITION_SPOOL_FILE);
-    let mut position_spool = PositionSpoolWriter::create(&position_spool_path)?;
-    let mut position_scratch = Vec::new();
-
-    let posting_spool = SpoolDirectory::create(index_path.join(POSTING_SPOOL_DIRECTORY))?;
-    let mut posting_spool_writer = ShardSpoolWriter::create(posting_spool.path())?;
+    let mut vocabulary = Vocabulary::default();
     let mut videos = Vec::<VideoMeta>::new();
     let mut video_ids = HashMap::<String, u32>::new();
     let mut document_count = 0_u32;
@@ -292,15 +124,6 @@ where
             video
         } else {
             let video = videos.len() as u32;
-            let title_counts = token_counts(&source.title)?;
-            append_token_postings(
-                &mut posting_spool_writer,
-                title_counts,
-                video,
-                IndexedField::Title,
-                &mut position_spool,
-                &mut position_scratch,
-            )?;
             videos.push(VideoMeta {
                 id: source.video_id.clone(),
                 youtuber_id: source.youtuber_id.to_ascii_lowercase(),
@@ -321,21 +144,8 @@ where
         document_count = document_count.checked_add(1).ok_or_else(|| {
             Error::InvalidInput("corpus contains more than 4 billion documents".to_string())
         })?;
-        let text_counts = token_counts(&source.text)?;
-        let document_tokens = text_counts
-            .terms
-            .values()
-            .map(|token| u32::from(token.frequency))
-            .sum::<u32>();
+        let document_tokens = vocabulary.learn(&source.text, 1)?;
         total_tokens = total_tokens.saturating_add(u64::from(document_tokens));
-        append_token_postings(
-            &mut posting_spool_writer,
-            text_counts,
-            document,
-            IndexedField::Text,
-            &mut position_spool,
-            &mut position_scratch,
-        )?;
 
         if let Some(previous_start) = last_document_start[video as usize]
             && source.t_start_ms < previous_start
@@ -359,8 +169,6 @@ where
         })?;
     }
     let block_count = document_store.finish()?;
-    position_spool.finish()?;
-    posting_spool_writer.finish()?;
 
     let mut channel_output = ColdWriter::create(&index_path.join(CHANNELS_FILE))?;
     serde_json::to_writer(&mut channel_output, &channels)?;
@@ -368,14 +176,7 @@ where
     let mut video_output = ColdWriter::create(&index_path.join(VIDEOS_FILE))?;
     serde_json::to_writer(&mut video_output, &videos)?;
     video_output.finish()?;
-    let position_spool = MappedFile::open(&position_spool_path, POSITION_SPOOL_MAGIC)?;
-    let lexicon = write_postings(index_path, posting_spool.path(), &videos, &position_spool)?;
-    drop(posting_spool);
-    drop(position_spool);
-    fs::remove_file(&position_spool_path)?;
-
-    write_pair_indexes(index_path, &lexicon, &videos, document_count)?;
-    let term_count = lexicon.len();
+    let term_count = write_words(index_path, vocabulary, &videos, document_count)?;
 
     let average_document_tokens = if document_count == 0 {
         0.0
@@ -387,7 +188,7 @@ where
         documents: document_count,
         videos: videos.len() as u32,
         channels: channels.len() as u32,
-        terms: term_count as u32,
+        terms: term_count,
         blocks: block_count,
         average_document_tokens,
         max_view_count: videos
@@ -422,7 +223,7 @@ where
         documents: u64::from(document_count),
         videos: videos.len(),
         channels: channels.len(),
-        terms: term_count,
+        terms: widen(term_count),
         index_bytes,
         elapsed_ms: started.elapsed().as_millis(),
     })
@@ -481,576 +282,82 @@ fn for_each_corpus_line(
     Ok(())
 }
 
-fn write_postings(
+/// Writes everything that is found by words, and returns how many there are.
+fn write_words(
     index_path: &Path,
-    posting_spool_directory: &Path,
-    videos: &[VideoMeta],
-    position_spool: &MappedFile,
-) -> Result<Vec<LexiconBuildEntry>> {
-    let shard_paths = refine_posting_shards(posting_spool_directory)?;
-    // Decode each shard once. Postings take a placeholder header whose count is
-    // rewritten afterwards. Position payloads stay in the spool directory until
-    // the offset tables are known, so a failed build cannot leave them in the
-    // generation.
-    let positions_payload_path = posting_spool_directory.join(".positions.payload");
-    let full_positions_payload_path = posting_spool_directory.join(".positions.full.payload");
-    let mut postings = create_with_header(&index_path.join(POSTINGS_FILE), POSTINGS_MAGIC, 0)?;
-    let mut positions = ColdWriter::create(&positions_payload_path)?;
-    let mut full_positions = ColdWriter::create(&full_positions_payload_path)?;
-    let mut postings_position = u64::try_from(HEADER_BYTES)
-        .map_err(|_| Error::Corrupt("index header length exceeds u64".to_string()))?;
-    let mut positions_position = 0_u32;
-    let mut full_positions_position = 0_u32;
-    let mut position_offsets = Vec::new();
-    let mut full_position_offsets = Vec::new();
-    let mut lexicon = Vec::new();
-    // Appends one field's postings and positions; returns the postings offset
-    // and encoded length.
-    let mut append = |list: &[BuildPosting]| -> Result<(u64, u32)> {
-        let encoded = encode_postings(
-            list.iter()
-                .map(|posting| (posting.id, u32::from(posting.frequency))),
-        );
-        let offset = postings_position;
-        postings.write_all(&encoded)?;
-        let encoded_len = u64::try_from(encoded.len())
-            .map_err(|_| Error::Corrupt("encoded postings exceed u64 length".to_string()))?;
-        postings_position = postings_position
-            .checked_add(encoded_len)
-            .ok_or_else(|| Error::Corrupt("postings file exceeds u64 length".to_string()))?;
-        position_offsets.push(positions_position);
-        full_position_offsets.push(full_positions_position);
-        let (first_bytes, remaining_bytes) =
-            write_position_lists(list, position_spool, &mut positions, &mut full_positions)?;
-        positions_position = positions_position
-            .checked_add(first_bytes)
-            .ok_or_else(|| Error::Corrupt("positions file exceeds u32 length".to_string()))?;
-        full_positions_position = full_positions_position
-            .checked_add(remaining_bytes)
-            .ok_or_else(|| Error::Corrupt("full positions file exceeds u32 length".to_string()))?;
-        let encoded_len_u32 = u32::try_from(encoded.len())
-            .map_err(|_| Error::Corrupt("encoded postings exceed u32 length".to_string()))?;
-        Ok((offset, encoded_len_u32))
-    };
-
-    for path in shard_paths {
-        let mut terms = read_posting_shard(&path)?.into_iter().collect::<Vec<_>>();
-        terms.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        for (term, lists) in terms {
-            let (text_offset, text_length) = append(&lists.text)?;
-            let fuzzy_title_frequency = lists.title.iter().fold(0_u32, |frequency, posting| {
-                frequency.saturating_add(
-                    videos
-                        .get(posting.id as usize)
-                        .map_or(0, |video| video.documents.len() as u32),
-                )
-            });
-            let (title_offset, title_length) = append(&lists.title)?;
-            lexicon.push(LexiconBuildEntry {
-                term,
-                text_offset,
-                text_length,
-                text_frequency: lists.text.len() as u32,
-                title_offset,
-                title_length,
-                title_frequency: lists.title.len() as u32,
-                fuzzy_title_frequency,
-            });
-        }
-    }
-    position_offsets.push(positions_position);
-    full_position_offsets.push(full_positions_position);
-    positions.finish()?;
-    full_positions.finish()?;
-    finish_posting_files(
-        index_path,
-        postings,
-        lexicon.len(),
-        &position_offsets,
-        &full_position_offsets,
-        &positions_payload_path,
-        &full_positions_payload_path,
-    )?;
-    write_fuzzy_index(
-        index_path,
-        lexicon.iter().enumerate().map(|(index, entry)| {
-            (
-                index as u32,
-                entry.term.as_str(),
-                entry.text_frequency,
-                entry.fuzzy_title_frequency,
-            )
-        }),
-    )?;
-    write_lexicon(index_path, &lexicon)?;
-    Ok(lexicon)
-}
-
-fn finish_posting_files(
-    index_path: &Path,
-    mut postings: ColdWriter,
-    term_count: usize,
-    position_offsets: &[u32],
-    full_position_offsets: &[u32],
-    positions_payload_path: &Path,
-    full_positions_payload_path: &Path,
-) -> Result<()> {
-    let term_count_u32 = u32::try_from(term_count)
-        .map_err(|_| Error::Corrupt("term count exceeds u32".to_string()))?;
-    postings.seek(SeekFrom::Start(0))?;
-    let mut header = Vec::with_capacity(HEADER_BYTES);
-    write_header(&mut header, POSTINGS_MAGIC, term_count_u32);
-    postings.write_all(&header)?;
-    postings.finish()?;
-    write_positions_file(
-        &index_path.join(POSITIONS_FILE),
-        *POSITIONS_MAGIC,
-        term_count_u32,
-        position_offsets,
-        positions_payload_path,
-    )?;
-    write_positions_file(
-        &index_path.join(FULL_POSITIONS_FILE),
-        *FULL_POSITIONS_MAGIC,
-        term_count_u32,
-        full_position_offsets,
-        full_positions_payload_path,
-    )?;
-    fs::remove_file(positions_payload_path)?;
-    fs::remove_file(full_positions_payload_path)?;
-    Ok(())
-}
-
-fn write_positions_file(
-    path: &Path,
-    magic: [u8; 8],
-    count: u32,
-    offsets: &[u32],
-    payload: &Path,
-) -> Result<()> {
-    let mut output = create_with_header(path, &magic, count)?;
-    for offset in offsets {
-        output.write_all(&offset.to_le_bytes())?;
-    }
-    copy_payload(payload, &mut output)?;
-    output.finish()?;
-    Ok(())
-}
-
-fn copy_payload(path: &Path, output: &mut ColdWriter) -> Result<()> {
-    let mut input = ColdReader::open(path)?;
-    std::io::copy(&mut input, output)?;
-    Ok(())
-}
-
-/// Creates `path` and writes the standard index header to it.
-fn create_with_header(path: &Path, magic: &[u8; 8], count: u32) -> Result<ColdWriter> {
-    let mut output = ColdWriter::create(path)?;
-    let mut header = Vec::with_capacity(HEADER_BYTES);
-    write_header(&mut header, magic, count);
-    output.write_all(&header)?;
-    Ok(output)
-}
-
-fn refine_posting_shards(directory: &Path) -> Result<Vec<PathBuf>> {
-    refine_spool_shards::<SpoolPosting>(directory)
-}
-
-fn refine_spool_shards<R: ShardRecord>(directory: &Path) -> Result<Vec<PathBuf>> {
-    refine_spool_shards_with_limit::<R>(directory, MAX_POSTING_SHARD_BYTES)
-}
-
-fn refine_spool_shards_with_limit<R: ShardRecord>(
-    directory: &Path,
-    maximum_bytes: u64,
-) -> Result<Vec<PathBuf>> {
-    if maximum_bytes == 0 {
-        return Err(Error::InvalidInput(
-            "spool shard limit must be positive".to_string(),
-        ));
-    }
-    let mut paths = Vec::new();
-    let mut next_id = 0_u64;
-    for shard in 0..POSTING_SHARDS {
-        let path = directory.join(format!("{shard:03}.bin"));
-        if path.exists() {
-            refine_spool_shard::<R>(directory, path, 1, maximum_bytes, &mut next_id, &mut paths)?;
-        }
-    }
-    Ok(paths)
-}
-
-fn refine_spool_shard<R: ShardRecord>(
-    directory: &Path,
-    path: PathBuf,
-    depth: usize,
-    maximum_bytes: u64,
-    next_id: &mut u64,
-    output_paths: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let mut pending = vec![(path, depth)];
-    while let Some((path, depth)) = pending.pop() {
-        if fs::metadata(&path)?.len() <= maximum_bytes {
-            output_paths.push(path);
-            continue;
-        }
-
-        let mut input = BufReader::new(ColdReader::open(&path)?);
-        let mut outputs = (0..257).map(|_| None).collect::<Vec<Option<ColdWriter>>>();
-        let mut child_paths = vec![None; 257];
-        let mut first_key = None::<Vec<u8>>;
-        let mut common_prefix_length = usize::MAX;
-        let mut all_same_key = true;
-        let mut record = R::default();
-        while R::read_into(&mut input, &mut record)? {
-            let record_key = record.key();
-            if let Some(first_key) = first_key.as_deref() {
-                let shared_prefix = depth.min(first_key.len()).min(record_key.len());
-                common_prefix_length = common_prefix_length.min(
-                    shared_prefix
-                        + first_key[shared_prefix..]
-                            .iter()
-                            .zip(&record_key[shared_prefix..])
-                            .take_while(|(left, right)| left == right)
-                            .count(),
-                );
-                all_same_key &= first_key == record_key;
-            } else {
-                first_key = Some(record_key.to_vec());
-            }
-            let key = record_key
-                .get(depth)
-                .map_or(0, |byte| usize::from(*byte) + 1);
-            if outputs[key].is_none() {
-                let child = directory.join(format!("refined-{:08}.bin", *next_id));
-                *next_id = next_id
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Corrupt("posting shard id overflows".to_string()))?;
-                outputs[key] = Some(ColdWriter::create_posting_shard(&child)?);
-                child_paths[key] = Some(child);
-            }
-            record.write(outputs[key].as_mut().expect("refined shard exists"))?;
-        }
-        drop(input);
-        for output in outputs.into_iter().flatten() {
-            output.finish()?;
-        }
-        fs::remove_file(path)?;
-
-        let mut children = child_paths.into_iter().flatten().collect::<Vec<_>>();
-        if children.len() == 1 {
-            let child = children.pop().expect("one refined child");
-            if all_same_key {
-                // A complete key cannot be partitioned further, so this shard
-                // stays above the limit.
-                output_paths.push(child);
-            } else {
-                if common_prefix_length <= depth {
-                    return Err(Error::Corrupt(
-                        "posting shard refinement did not advance".to_string(),
-                    ));
-                }
-                pending.push((child, common_prefix_length));
-            }
-            continue;
-        }
-
-        // The stack is LIFO. Push in reverse byte order so completed leaves
-        // retain the lexicographic ordering required by the index writers.
-        for child in children.into_iter().rev() {
-            pending.push((child, depth + 1));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct SpoolPosting {
-    term: Vec<u8>,
-    posting: BuildPosting,
-    field: IndexedField,
-}
-
-trait ShardRecord: Sized + Default {
-    fn key(&self) -> &[u8];
-    fn read_into<R: Read>(input: &mut R, record: &mut Self) -> Result<bool>;
-    fn write(&self, output: &mut dyn Write) -> Result<()>;
-}
-
-impl ShardRecord for SpoolPosting {
-    fn key(&self) -> &[u8] {
-        &self.term
-    }
-
-    fn read_into<R: Read>(input: &mut R, record: &mut Self) -> Result<bool> {
-        read_spool_posting(input, record)
-    }
-
-    fn write(&self, output: &mut dyn Write) -> Result<()> {
-        write_spool_posting(output, &self.term, self.posting, self.field)
-    }
-}
-
-fn write_spool_posting(
-    output: &mut (impl Write + ?Sized),
-    term: &[u8],
-    posting: BuildPosting,
-    field: IndexedField,
-) -> Result<()> {
-    let term_length = u16::try_from(term.len())
-        .map_err(|_| Error::InvalidInput("term exceeds 65,535 bytes".to_string()))?;
-    output.write_all(&term_length.to_le_bytes())?;
-    output.write_all(term)?;
-    output.write_all(&[field as u8])?;
-    output.write_all(&posting.id.to_le_bytes())?;
-    output.write_all(&posting.position_offset.to_le_bytes())?;
-    output.write_all(&posting.position_length.to_le_bytes())?;
-    output.write_all(&posting.frequency.to_le_bytes())?;
-    Ok(())
-}
-
-fn read_spool_bytes(input: &mut impl Read, length: usize, output: &mut Vec<u8>) -> Result<()> {
-    output.clear();
-    output.reserve(length);
-    let limit = u64::try_from(length)
-        .map_err(|_| Error::Corrupt("spool record length exceeds u64".to_string()))?;
-    let read = input.by_ref().take(limit).read_to_end(output)?;
-    if read != length {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "spool record is truncated",
-        )));
-    }
-    Ok(())
-}
-
-fn read_spool_posting(input: &mut impl Read, record: &mut SpoolPosting) -> Result<bool> {
-    let mut length_bytes = [0_u8; 2];
-    if input.read(&mut length_bytes[..1])? == 0 {
-        return Ok(false);
-    }
-    input.read_exact(&mut length_bytes[1..])?;
-    let length = usize::from(u16::from_le_bytes(length_bytes));
-    if length == 0 {
-        return Err(Error::Corrupt(
-            "posting shard contains an empty term".to_string(),
-        ));
-    }
-    read_spool_bytes(input, length, &mut record.term)?;
-    if std::str::from_utf8(&record.term).is_err() {
-        return Err(Error::Corrupt(
-            "posting shard term is not UTF-8".to_string(),
-        ));
-    }
-    let mut encoded = [0_u8; 13];
-    input.read_exact(&mut encoded)?;
-    record.field = match encoded[0] {
-        0 => IndexedField::Text,
-        1 => IndexedField::Title,
-        _ => {
-            return Err(Error::Corrupt(
-                "posting shard field discriminator is invalid".to_string(),
-            ));
-        }
-    };
-    record.posting = BuildPosting {
-        id: u32::from_le_bytes(
-            encoded[1..5]
-                .try_into()
-                .map_err(|_| Error::Corrupt("posting shard id is truncated".to_string()))?,
-        ),
-        position_offset: u32::from_le_bytes(
-            encoded[5..9]
-                .try_into()
-                .map_err(|_| Error::Corrupt("posting shard offset is truncated".to_string()))?,
-        ),
-        position_length: u16::from_le_bytes(
-            encoded[9..11]
-                .try_into()
-                .map_err(|_| Error::Corrupt("posting shard length is truncated".to_string()))?,
-        ),
-        frequency: u16::from_le_bytes(
-            encoded[11..13]
-                .try_into()
-                .map_err(|_| Error::Corrupt("posting shard frequency is truncated".to_string()))?,
-        ),
-    };
-    Ok(true)
-}
-
-fn read_posting_shard(path: &Path) -> Result<HashMap<String, TermBuild>> {
-    let mut input = BufReader::new(ColdReader::open(path)?);
-    let mut terms = HashMap::<String, TermBuild>::new();
-    let mut record = SpoolPosting::default();
-    while read_spool_posting(&mut input, &mut record)? {
-        let term = std::str::from_utf8(&record.term)
-            .map_err(|_| Error::Corrupt("posting shard term is not UTF-8".to_string()))?;
-        if let Some(lists) = terms.get_mut(term) {
-            match record.field {
-                IndexedField::Text => lists.text.push(record.posting),
-                IndexedField::Title => lists.title.push(record.posting),
-            }
-        } else {
-            let mut lists = TermBuild::default();
-            match record.field {
-                IndexedField::Text => lists.text.push(record.posting),
-                IndexedField::Title => lists.title.push(record.posting),
-            }
-            terms.insert(term.to_owned(), lists);
-        }
-    }
-    Ok(terms)
-}
-
-/// Writes the pair indexes of the titles and the lines. Pairs need the complete
-/// lexicon, so the stored texts are read again. The pairs of titles and lines
-/// are never on disk at once, nor with the posting spool.
-fn write_pair_indexes(
-    index_path: &Path,
-    lexicon: &[LexiconBuildEntry],
+    mut vocabulary: Vocabulary,
     videos: &[VideoMeta],
     documents: u32,
-) -> Result<()> {
-    let common = lexicon
-        .iter()
-        .zip(0_u32..)
-        .filter(|(entry, _)| safe_document_frequency(entry) > bigram_document_minimum())
-        .map(|(entry, term)| (term, entry.term.as_str()));
-    let common = CommonWords::new(common)?;
-    let spool_path = index_path.join(BIGRAM_SPOOL_DIRECTORY);
-
-    let spool = SpoolDirectory::create(spool_path.clone())?;
-    let mut titles = PairCollector::new(&common, spool.path());
-    let mut video_count = 0_u32;
+) -> Result<u32> {
+    // A word of a title counts for every line of its video.
     for video in videos {
-        titles.add(&video.title, video_count)?;
-        video_count = video_count.saturating_add(1);
+        let lines = u32::try_from(video.documents.len()).unwrap_or(u32::MAX);
+        vocabulary.learn(&video.title, lines)?;
+    }
+    let mut terms = vocabulary.number(bigram_document_minimum())?;
+    let term_count = u32::try_from(terms.len()).unwrap_or(u32::MAX);
+    let titles = u32::try_from(videos.len()).unwrap_or(u32::MAX);
+
+    let spool = SpoolDirectory::create(index_path.join(SPOOL_DIRECTORY))?;
+    let mut words = word_runs(spool.path(), term_count, HELD_RECORDS);
+    let mut pairs = pair_runs(&terms, spool.path(), "title-pairs", HELD_RECORDS);
+    for (video, line) in videos.iter().zip(0_u32..) {
+        terms.scan(
+            &video.title,
+            line,
+            IndexedField::Title,
+            &mut words,
+            &mut pairs,
+        )?;
     }
     let path = index_path.join(bigram::TITLE_BIGRAM_FILE);
-    titles.finish(&path, video_count.max(1))?;
-    drop(spool);
+    write_pairs(pairs, &terms, &path, titles.max(1))?;
 
-    let spool = SpoolDirectory::create(spool_path)?;
-    let mut texts = PairCollector::new(&common, spool.path());
-    for_each_text(index_path, |document, text| texts.add(text, document))?;
+    let mut pairs = pair_runs(&terms, spool.path(), "text-pairs", HELD_RECORDS);
+    for_each_text(index_path, |document, text| {
+        terms.scan(text, document, IndexedField::Text, &mut words, &mut pairs)
+    })?;
     let path = index_path.join(bigram::TEXT_BIGRAM_FILE);
-    texts.finish(&path, documents.max(1))
+    write_pairs(pairs, &terms, &path, documents.max(1))?;
+
+    let lists = write_word_lists(words, index_path, term_count, documents, titles)?;
+    drop(spool);
+    let lists = lists.as_chunks::<2>().0;
+    let fuzzy = terms.iter().zip(lists).zip(0_u32..);
+    let fuzzy = fuzzy.map(|(((word, weight), [text, _]), term)| {
+        // The rest of a word's weight is that of its titles.
+        (term, word, text.lines, weight.saturating_sub(text.lines))
+    });
+    write_fuzzy_index(index_path, fuzzy)?;
+    write_lexicon(index_path, &terms, lists)?;
+    Ok(term_count)
 }
 
-const fn safe_document_frequency(term: &LexiconBuildEntry) -> u32 {
-    term.text_frequency
-        .saturating_add(term.fuzzy_title_frequency)
-}
-
-fn write_position_lists(
-    postings: &[BuildPosting],
-    spool: &MappedFile,
-    first_positions: &mut impl Write,
-    remaining_positions: &mut impl Write,
-) -> Result<(u32, u32)> {
-    let mut first = Vec::with_capacity(postings.len());
-    let mut remaining_bytes = 0_u32;
-    for posting in postings {
-        let start = HEADER_BYTES
-            .checked_add(posting.position_offset as usize)
-            .ok_or_else(|| Error::Corrupt("position spool offset overflows".to_string()))?;
-        let end = start
-            .checked_add(usize::from(posting.position_length))
-            .ok_or_else(|| Error::Corrupt("position spool range overflows".to_string()))?;
-        let encoded = spool
-            .bytes()
-            .get(start..end)
-            .ok_or_else(|| Error::Corrupt("position spool range is out of bounds".to_string()))?;
-        let mut cursor = 0_usize;
-        first.push(read_varint(encoded, &mut cursor, encoded.len())?);
-
-        let remaining = &encoded[cursor..];
-        remaining_positions.write_all(remaining)?;
-        remaining_bytes = remaining_bytes
-            .checked_add(u32::try_from(remaining.len()).map_err(|_| {
-                Error::Corrupt("encoded remaining positions exceed u32 length".to_string())
-            })?)
-            .ok_or_else(|| Error::Corrupt("remaining position stream exceeds 4 GiB".to_string()))?;
-    }
-    let first = byte_column::encode(first);
-    first_positions.write_all(&first)?;
-    let first_bytes = u32::try_from(first.len())
-        .map_err(|_| Error::Corrupt("first position stream exceeds 4 GiB".to_string()))?;
-    Ok((first_bytes, remaining_bytes))
-}
-
-fn write_lexicon(index_path: &Path, entries: &[LexiconBuildEntry]) -> Result<()> {
+fn write_lexicon(index_path: &Path, terms: &Terms, lists: &[[List; 2]]) -> Result<()> {
     let mut entry_bytes = Vec::new();
-    let mut offsets = Vec::with_capacity(entries.len() + 1);
-    for entry in entries {
-        offsets.push(entry_bytes.len() as u64);
-        let term = entry.term.as_bytes();
-        let length = u16::try_from(term.len())
-            .map_err(|_| Error::Corrupt("term exceeds u16 length".to_string()))?;
+    let mut offsets = Vec::with_capacity(terms.len().saturating_add(1));
+    for ((word, _), lists) in terms.iter().zip(lists) {
+        offsets.push(entry_bytes.len());
+        let length = u16::try_from(word.len())
+            .map_err(|_| Error::InvalidInput("a term exceeds 65,535 bytes".to_string()))?;
         entry_bytes.extend_from_slice(&length.to_le_bytes());
-        entry_bytes.extend_from_slice(term);
-        entry_bytes.extend_from_slice(&entry.text_offset.to_le_bytes());
-        entry_bytes.extend_from_slice(&entry.text_length.to_le_bytes());
-        entry_bytes.extend_from_slice(&entry.text_frequency.to_le_bytes());
-        entry_bytes.extend_from_slice(&entry.title_offset.to_le_bytes());
-        entry_bytes.extend_from_slice(&entry.title_length.to_le_bytes());
-        entry_bytes.extend_from_slice(&entry.title_frequency.to_le_bytes());
+        entry_bytes.extend_from_slice(word.as_bytes());
+        for list in lists {
+            entry_bytes.extend_from_slice(&list.offset.to_le_bytes());
+            entry_bytes.extend_from_slice(&list.bytes.to_le_bytes());
+            entry_bytes.extend_from_slice(&list.lines.to_le_bytes());
+        }
     }
-    offsets.push(entry_bytes.len() as u64);
+    offsets.push(entry_bytes.len());
 
-    let mut output = create_with_header(
-        &index_path.join(LEXICON_FILE),
-        LEXICON_MAGIC,
-        entries.len() as u32,
-    )?;
+    let count = u32::try_from(terms.len()).unwrap_or(u32::MAX);
+    let mut output = create_with_header(&index_path.join(LEXICON_FILE), *LEXICON_MAGIC, count)?;
     for offset in offsets {
+        let offset = u64::try_from(offset).unwrap_or(u64::MAX);
         output.write_all(&offset.to_le_bytes())?;
     }
     output.write_all(&entry_bytes)?;
     output.finish()?;
-    Ok(())
-}
-
-fn token_counts(value: &str) -> Result<TokenCounts> {
-    let mut counts = TokenCounts {
-        terms: HashMap::new(),
-        tails: Vec::new(),
-    };
-    let mut position = 0_u32;
-    for_each_token(value, |token| {
-        record_token(&mut counts, token, &mut position)
-    })?;
-    Ok(counts)
-}
-
-/// Counts one occurrence. Only a term's first occurrence in the field
-/// allocates its key; a repeat is a lookup by `&str`.
-fn record_token(counts: &mut TokenCounts, token: &str, position: &mut u32) -> Result<()> {
-    if let Some(entry) = counts.terms.get_mut(token) {
-        let tail = u32::try_from(counts.tails.len()).map_err(|_| {
-            Error::InvalidInput("one field contains more than 4 billion repeats".to_string())
-        })?;
-        counts.tails.push(PositionNode {
-            position: *position,
-            previous: entry.tail,
-        });
-        entry.frequency = entry.frequency.checked_add(1).ok_or_else(|| {
-            Error::InvalidInput("one term occurs more than 65,535 times in a field".to_string())
-        })?;
-        entry.tail = Some(tail);
-    } else {
-        counts.terms.insert(
-            token.to_owned(),
-            TokenBuild {
-                frequency: 1,
-                first_position: *position,
-                tail: None,
-            },
-        );
-    }
-    *position = position
-        .checked_add(1)
-        .ok_or_else(|| Error::InvalidInput("one field exceeds 4 billion tokens".to_string()))?;
     Ok(())
 }
 
@@ -1077,51 +384,7 @@ pub(super) fn for_each_token(value: &str, mut visit: impl FnMut(&str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
     use tempfile::tempdir;
-
-    fn posting() -> BuildPosting {
-        BuildPosting {
-            id: 7,
-            position_offset: 11,
-            position_length: 13,
-            frequency: 17,
-        }
-    }
-
-    #[test]
-    fn spool_field_discriminator_round_trips_and_rejects_unknown_values() {
-        for field in [IndexedField::Text, IndexedField::Title] {
-            let mut bytes = Vec::new();
-            write_spool_posting(&mut bytes, b"term", posting(), field).unwrap();
-            let mut decoded = SpoolPosting::default();
-            assert!(read_spool_posting(&mut Cursor::new(&bytes), &mut decoded).unwrap());
-            assert_eq!(decoded.term, b"term");
-            assert_eq!(decoded.field, field);
-            assert_eq!(decoded.posting.id, 7);
-            assert_eq!(decoded.posting.position_offset, 11);
-            assert_eq!(decoded.posting.position_length, 13);
-            assert_eq!(decoded.posting.frequency, 17);
-        }
-
-        let mut invalid = Vec::new();
-        write_spool_posting(&mut invalid, b"term", posting(), IndexedField::Text).unwrap();
-        invalid[2 + "term".len()] = 2;
-        let mut decoded = SpoolPosting::default();
-        assert!(matches!(
-            read_spool_posting(&mut Cursor::new(invalid), &mut decoded),
-            Err(Error::Corrupt(_))
-        ));
-
-        let mut truncated = Vec::new();
-        write_spool_posting(&mut truncated, b"term", posting(), IndexedField::Text).unwrap();
-        truncated.pop();
-        let mut decoded = SpoolPosting::default();
-        assert!(matches!(
-            read_spool_posting(&mut Cursor::new(truncated), &mut decoded),
-            Err(Error::Io(_))
-        ));
-    }
 
     #[test]
     fn posting_write_leaves_no_temporary_payloads_in_the_generation() {
@@ -1152,62 +415,6 @@ mod tests {
         assert!(index_path.join("positions.full.bin").exists());
     }
 
-    /// The terms of each shard after splitting a spool of these postings.
-    fn split_shards(terms: &[&str], limit: u64) -> Vec<Vec<String>> {
-        let directory = tempdir().unwrap();
-        let mut writer = ShardSpoolWriter::create(directory.path()).unwrap();
-        for term in terms {
-            writer
-                .append_posting(term, posting(), IndexedField::Text)
-                .unwrap();
-        }
-        writer.finish().unwrap();
-        let paths =
-            refine_spool_shards_with_limit::<SpoolPosting>(directory.path(), limit).unwrap();
-        let mut shards = Vec::new();
-        for path in paths {
-            let length = fs::metadata(&path).unwrap().len();
-            let mut input = BufReader::new(File::open(path).unwrap());
-            let mut shard = Vec::new();
-            let mut record = SpoolPosting::default();
-            while read_spool_posting(&mut input, &mut record).unwrap() {
-                shard.push(String::from_utf8(record.term.clone()).unwrap());
-            }
-            assert!(length <= limit || shard.iter().all(|term| *term == shard[0]));
-            shards.push(shard);
-        }
-        shards
-    }
-
-    #[test]
-    fn large_shards_split_into_ascending_terms_within_the_limit() {
-        let terms = (0..100).map(|index| format!("left{:03}", index * 37 % 100));
-        let terms = terms.collect::<Vec<_>>();
-        let terms = terms.iter().map(String::as_str).collect::<Vec<_>>();
-        let shards = split_shards(&terms, 128);
-        assert!(shards.len() > 20, "{} shards", shards.len());
-        assert_eq!(shards.concat().len(), terms.len());
-        // A shard may mix its terms, but all of them come before the next one's.
-        for two in shards.windows(2) {
-            assert!(two[0].iter().max() < two[1].iter().min());
-        }
-    }
-
-    #[test]
-    fn one_term_above_the_limit_stays_whole_after_a_long_common_prefix() {
-        let common = "a".repeat(30_000);
-        let (left, right) = (format!("{common}x"), format!("{common}y"));
-        let shards = split_shards(&[&right, &left, &right, &common, &left], 128);
-        assert_eq!(
-            shards,
-            [
-                vec![common],
-                vec![left.clone(), left],
-                vec![right.clone(), right]
-            ]
-        );
-    }
-
     #[test]
     fn spool_directories_clean_stale_and_failed_build_state() {
         let root = tempdir().unwrap();
@@ -1220,38 +427,5 @@ mod tests {
             fs::write(spool.path().join("partial"), b"new").unwrap();
         }
         assert!(!path.exists());
-    }
-
-    #[test]
-    #[ignore = "release timing harness; run scripts/perf/hot-paths.sh"]
-    #[allow(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        clippy::print_stdout
-    )]
-    fn workload_token_counts() {
-        let mut texts = Vec::with_capacity(4_000);
-        for index in 0..4_000 {
-            texts.push(format!(
-                "The Rust compiler maps memory onto a compact search index {index}. \
-                 This transcript chunk keeps unicode café and punctuation, it's fast."
-            ));
-        }
-        let mut checksum = 0_u64;
-        let started = std::time::Instant::now();
-        let iters = 8_u32;
-        for _ in 0..iters {
-            for text in &texts {
-                let counts = token_counts(std::hint::black_box(text)).expect("tokens");
-                checksum = checksum.wrapping_add(u64::try_from(counts.terms.len()).unwrap_or(0));
-                checksum = checksum.wrapping_add(u64::try_from(counts.tails.len()).unwrap_or(0));
-            }
-        }
-        let elapsed_ms = started.elapsed().as_millis();
-        let unit_ns = elapsed_ms.saturating_mul(1_000_000) / u128::from(iters);
-        println!(
-            "BENCH name=token_counts elapsed_ms={elapsed_ms} iters={iters} unit_ns={unit_ns} checksum={}",
-            std::hint::black_box(checksum)
-        );
     }
 }

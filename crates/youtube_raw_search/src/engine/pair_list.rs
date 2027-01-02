@@ -13,7 +13,7 @@
 //! - the index and end (32 bits each) of every posting whose field has all end
 //!   bits set, because its end does not fit.
 //!
-//! `blood/pairs` writes these lists, and this module reads them.
+//! `blood/index` writes these lists, and this module reads them.
 //!
 //! A search looks up the lines it already matched, in order. Counting the clear
 //! bits of a word passes 64 bits of IDs that end before the next wanted line

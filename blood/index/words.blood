@@ -1,0 +1,156 @@
+/// Finds the words of a text. A word is a run of letters and digits in lower
+/// case. Only ASCII is folded and split here; every byte from 128 on counts as a
+/// letter. The caller hands over other text already in lower case and with
+/// spaces between its words.
+///
+/// The words of an index are numbered from 0. Their bytes are one after another
+/// in `words`, and `ends` has where each of them ends. A hash table finds them:
+/// a slot has the hash of a word and the word's number plus one, or zeros.
+///
+/// Every function here is total: any input gives a result or false, never a trap.
+namespace ytsearch.index
+
+/// No word has this number.
+pub const NO_WORD: u32 = 4294967295u32
+/// A record has the number of a word and its field, so this is the limit.
+pub const MOST_WORDS: u64 = 2147483647
+
+/// A letter or digit in lower case, 0 for what separates words.
+priv const FOLDED: [u8; 256] = folded()
+
+priv fn folded() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        let byte = i.to_u8()
+        if byte >= 128 || std.text.is_ascii_alnum(byte) { out[i] = std.text.ascii_lower(byte) }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(hash: u32, byte: u8) -> u32 { (hash ^ byte.to_u32()) * 2654435769u32 }
+
+@inline(always)
+priv fn first_slot(hash: u32, slots: u64) -> u64 { (hash ^ (hash >> 15)).to_u64() & (slots - 1) }
+
+/// Whether `table` has a power of two of slots, two numbers each, for `words`.
+priv fn fits(table: [u32], words: u64) -> bool {
+    let slots = table.len() / 2
+    words <= MOST_WORDS && slots > words && table.len() % 2 == 0 && slots & (slots - 1) == 0
+}
+
+/// Fills `table` for these words, which are all different. False if the parts
+/// do not fit together.
+pub fn number(words: [u8], ends: [u32], mut table: [u32]) -> bool {
+    if !fits(table, ends.len()) { return false }
+    for i in 0..table.len() { table[i] = 0 }
+    let slots = table.len() / 2
+    let start: u64 = 0
+    for word in 0..ends.len() {
+        let end = ends[word].to_u64()
+        if end <= start || end > words.len() { return false }
+        let hash: u32 = 0
+        for i in start..end { hash = mix(hash, words[i]) }
+        let slot = first_slot(hash, slots)
+        while table[slot * 2 + 1] != 0 { slot = (slot + 1) & (slots - 1) }
+        table[slot * 2] = hash
+        table[slot * 2 + 1] = word.to_u32() + 1
+        start = end
+    }
+    start == words.len()
+}
+
+/// Whether the bytes of `text` from `start` up to `end` are this word.
+@inline(always)
+priv fn is_word(text: [u8], start: u64, end: u64, words: [u8], ends: [u32], word: u64) -> bool {
+    if word >= ends.len() { return false }
+    let from = if word == 0 { 0u64 } else { ends[word - 1].to_u64() }
+    let to = ends[word].to_u64()
+    if to < from || to > words.len() || to - from != end - start { return false }
+    for i in 0..end - start {
+        if FOLDED[text[start + i].to_u64()] != words[from + i] { return false }
+    }
+    true
+}
+
+/// The number of the word at `start..end` of `text`, or `NO_WORD`.
+@inline(always)
+priv fn find(text: [u8], start: u64, end: u64, hash: u32, words: [u8], ends: [u32], table: [u32]) -> u32 {
+    let slots = table.len() / 2
+    let slot = first_slot(hash, slots)
+    for _ in 0..slots {
+        let word = table[slot * 2 + 1]
+        if word == 0 { return NO_WORD }
+        if table[slot * 2] == hash && is_word(text, start, end, words, ends, word.to_u64() - 1) { return word - 1 }
+        slot = (slot + 1) & (slots - 1)
+    }
+    NO_WORD
+}
+
+/// Adds the new words of `text` to the `count` words so far, and its number of
+/// words to `tokens`. `marks` and `weights` have a number for each word: a word
+/// whose mark is not `mark` yet gets it, and `weight` more weight. So with a mark
+/// for each line, a word's weight is that of the lines that have it.
+///
+/// Returns false, and changes nothing, if the outputs might be too short: they
+/// need room for the bytes of the text, and a word for every two bytes.
+pub fn learn(
+    text: [u8],
+    mark: u32,
+    weight: u32,
+    mut words: [u8],
+    mut ends: [u32],
+    mut table: [u32],
+    mut marks: [u32],
+    mut weights: [u32],
+    mut count: u64,
+    mut tokens: u32,
+) -> bool {
+    if text.len() > std.u32.MAX.to_u64() || count > ends.len() { return false }
+    let used = if count == 0 { 0u64 } else { ends[count - 1].to_u64() }
+    let most = text.len() / 2 + 1
+    if ends.len() - count < most || marks.len() != ends.len() || weights.len() != ends.len() { return false }
+    if used > words.len() || words.len() - used < text.len() || words.len() > std.u32.MAX.to_u64() { return false }
+    if !fits(table, count + most) { return false }
+    let slots = table.len() / 2
+    let at: u64 = 0
+    while at < text.len() {
+        let byte = FOLDED[text[at].to_u64()]
+        if byte == 0 {
+            at = at + 1
+            continue
+        }
+        let start = at
+        let hash: u32 = 0
+        while byte != 0 {
+            hash = mix(hash, byte)
+            at = at + 1
+            byte = if at < text.len() { FOLDED[text[at].to_u64()] } else { 0u8 }
+        }
+        tokens = tokens + 1
+        let slot = first_slot(hash, slots)
+        while table[slot * 2 + 1] != 0 {
+            let word = table[slot * 2 + 1].to_u64() - 1
+            if table[slot * 2] == hash && is_word(text, start, at, words, ends, word) { break }
+            slot = (slot + 1) & (slots - 1)
+        }
+        if table[slot * 2 + 1] == 0 {
+            for i in start..at { words[used + i - start] = FOLDED[text[i].to_u64()] }
+            used = used + at - start
+            ends[count] = used.to_u32()
+            marks[count] = 0
+            weights[count] = 0
+            count = count + 1
+            table[slot * 2] = hash
+            table[slot * 2 + 1] = count.to_u32()
+        }
+        let word = table[slot * 2 + 1].to_u64() - 1
+        if word >= count { return false }
+        if marks[word] != mark {
+            marks[word] = mark
+            weights[word] = if weights[word] > std.u32.MAX - weight { std.u32.MAX } else { weights[word] + weight }
+        }
+    }
+    true
+}

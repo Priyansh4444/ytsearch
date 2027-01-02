@@ -3,12 +3,11 @@ use crate::{
     cache_io::{ColdReader, ColdWriter},
     channel_ids_equal,
     format::{
-        FULL_POSITIONS_MAGIC, HEADER_BYTES, LEXICON_MAGIC, MappedFile, POSITION_SPOOL_MAGIC,
-        POSITIONS_MAGIC, POSTINGS_MAGIC, read_u16, read_u32, read_u64, read_varint, widen,
-        write_header, write_varint,
+        FULL_POSITIONS_MAGIC, HEADER_BYTES, LEXICON_MAGIC, MappedFile, POSITIONS_MAGIC, read_u16,
+        read_u32, read_u64, read_varint, widen, write_header,
     },
     fuzzy::{FUZZY_FILE, FuzzyCandidate, FuzzyIndex, write_index as write_fuzzy_index},
-    positions::{PositionCursor, write_remaining_positions},
+    positions::PositionCursor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,17 +32,7 @@ const LEXICON_FILE: &str = "lexicon.bin";
 const POSTINGS_FILE: &str = "postings.bin";
 const POSITIONS_FILE: &str = "positions.bin";
 const FULL_POSITIONS_FILE: &str = "positions.full.bin";
-const POSITION_SPOOL_FILE: &str = ".positions.spool";
-const POSTING_SPOOL_DIRECTORY: &str = ".postings.spool";
-const BIGRAM_SPOOL_DIRECTORY: &str = ".bigrams.spool";
-const POSTING_SHARDS: usize = 256;
-// Every spool shard above its limit is re-partitioned by one more key byte,
-// which costs a full read and write of that shard. Builds run on their own
-// Machines, whose volumes are bandwidth-capped, so these limits trade memory
-// for fewer passes: on the full corpus (2026-10-08) raising them from 32 MiB
-// and 3 MiB halved build writes with byte-identical output, and peak RSS rose
-// from 350 MB to 530 MB.
-const MAX_POSTING_SHARD_BYTES: u64 = 256 * 1024 * 1024;
+const SPOOL_DIRECTORY: &str = ".spool";
 const MIN_BIGRAM_TERM_DOCUMENTS: u32 = 50_000;
 
 // Tests compare the position scan with the bigram phrase path. Production
@@ -226,6 +215,7 @@ enum ManifestValidation {
 
 mod accelerators;
 mod bigram;
+mod blood_index;
 mod broad_fast;
 mod builder;
 mod byte_column;
@@ -238,6 +228,7 @@ mod partition;
 mod plan_bounds;
 mod postings;
 mod query_support;
+mod record_runs;
 mod reencode;
 mod single_token;
 mod skips;
@@ -257,10 +248,10 @@ fn json_object<const N: usize>(fields: [(&str, Value); N]) -> Value {
 #[cfg(test)]
 mod tests;
 mod video_documents;
+mod vocabulary;
+mod word_lists;
 
 pub use accelerators::accelerate_generation;
-#[cfg(test)]
-use builder::BuildPosting;
 pub(crate) use builder::build_publication_candidate;
 pub use builder::{build_index, slice_corpus};
 use document_store::{BlockCache, DocumentRecord, DocumentStore, DocumentTable};
@@ -274,17 +265,6 @@ use single_token::{
     compact_split_proximity_is_bounded,
 };
 pub(crate) use storage::WarmEngine;
-
-struct LexiconBuildEntry {
-    term: String,
-    text_offset: u64,
-    text_length: u32,
-    text_frequency: u32,
-    title_offset: u64,
-    title_length: u32,
-    title_frequency: u32,
-    fuzzy_title_frequency: u32,
-}
 
 #[derive(Clone)]
 pub struct RawSearchEngine {

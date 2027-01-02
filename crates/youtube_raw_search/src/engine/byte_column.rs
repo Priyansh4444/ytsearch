@@ -48,6 +48,7 @@ fn missing() -> Error {
     Error::Corrupt("byte column is missing a number".to_string())
 }
 
+#[cfg(test)]
 pub(super) fn encode(numbers: impl IntoIterator<Item = u32>) -> Vec<u8> {
     let mut column = ByteColumnWriter::default();
     numbers.into_iter().for_each(|number| column.push(number));
