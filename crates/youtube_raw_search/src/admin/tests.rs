@@ -104,18 +104,18 @@ fn headers() -> HeaderMap {
 
 async fn publish_remotely(root: &std::path::Path, state: &AdminState) {
     let job = state.remote_publication.prepare().await.unwrap();
-    let mut download = state
+    let download = state
         .remote_publication
         .open_snapshot(&job.job_id)
         .await
         .unwrap();
     let snapshot_path = root.join("off-reader-snapshot.sqlite3");
-    let mut snapshot_output = tokio::fs::File::create(&snapshot_path).await.unwrap();
-    tokio::io::copy(&mut download.file, &mut snapshot_output)
+    let snapshot = axum::body::to_bytes(download.body, usize::MAX)
         .await
         .unwrap();
-    snapshot_output.sync_all().await.unwrap();
-    drop(snapshot_output);
+    assert_eq!(u64::try_from(snapshot.len()).unwrap(), download.bytes);
+    assert_eq!(blake3::hash(&snapshot).to_hex().as_str(), download.blake3);
+    std::fs::write(&snapshot_path, &snapshot).unwrap();
     let snapshot_store = MutationStore::open_snapshot_read_only(&snapshot_path).unwrap();
     let output = root.join("off-reader-generation");
     GenerationBuilder::new(root.join("chunks.jsonl.gz"), root.join("channels.jsonl.gz"))

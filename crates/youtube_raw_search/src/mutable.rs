@@ -1,6 +1,8 @@
+use crate::cache_io::{ColdReader, SnapshotPace, release_read, settle_written};
 use blake3::Hash;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, backup::Backup,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    backup::{Backup, StepResult},
     params,
 };
 use std::{
@@ -9,7 +11,6 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    time::Duration,
 };
 use youtube_index_store::{
     ChannelDeletionScope, ChannelDocument, IndexOperation, IndexOperationState, IndexStoreError,
@@ -22,6 +23,7 @@ const MUTATION_SCHEMA_VERSION: i64 = 1;
 const BACKUP_PAGES_PER_STEP: i32 = 256;
 
 pub struct MutationStore {
+    path: PathBuf,
     connection: Mutex<Connection>,
 }
 
@@ -105,6 +107,7 @@ impl MutationStore {
             .map_err(map_sqlite)?;
         ensure_video_summary_columns(&connection)?;
         Ok(Self {
+            path: path.to_path_buf(),
             connection: Mutex::new(connection),
         })
     }
@@ -127,6 +130,7 @@ impl MutationStore {
             )));
         }
         Ok(Self {
+            path: path.to_path_buf(),
             connection: Mutex::new(connection),
         })
     }
@@ -295,6 +299,9 @@ impl MutationStore {
         result
     }
 
+    /// Copies the store as of now. The copy is paced and takes minutes, so it
+    /// reads through its own connection: a read transaction pins the sequence,
+    /// and mutations and summary reads do not wait for it.
     pub(crate) fn export_snapshot(
         &self,
         destination: &Path,
@@ -315,18 +322,13 @@ impl MutationStore {
         }
 
         let through_sequence = {
-            let mut connection = self.connection()?;
+            let mut connection = Connection::open(&self.path).map_err(map_sqlite)?;
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Deferred)
                 .map_err(map_sqlite)?;
             let through_sequence_sql = snapshot_sequence(&transaction)?;
             let mut output = Connection::open(&temporary).map_err(map_sqlite)?;
-            {
-                let backup = Backup::new(&transaction, &mut output).map_err(map_sqlite)?;
-                backup
-                    .run_to_completion(BACKUP_PAGES_PER_STEP, Duration::from_millis(1), None)
-                    .map_err(map_sqlite)?;
-            }
+            copy_paced(&transaction, &self.path, &mut output, &temporary)?;
             drop(output);
             transaction.commit().map_err(map_sqlite)?;
             u64::try_from(through_sequence_sql)
@@ -541,8 +543,48 @@ fn temporary_snapshot_path(destination: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
+/// Copies `source` page by page at the snapshot's disk rate, and keeps neither
+/// file in the page cache.
+fn copy_paced(
+    source: &Connection,
+    source_path: &Path,
+    output: &mut Connection,
+    output_path: &Path,
+) -> Result<(), IndexStoreError> {
+    let page_bytes = source
+        .query_row("PRAGMA page_size", [], |row| row_u64(row, 0))
+        .map_err(map_sqlite)?;
+    let source_file = File::open(source_path).map_err(map_io)?;
+    let output_file = File::open(output_path).map_err(map_io)?;
+    let backup = Backup::new(source, output).map_err(map_sqlite)?;
+    let mut pace = SnapshotPace::start();
+    let mut copied = 0_u64;
+    loop {
+        let step = backup.step(BACKUP_PAGES_PER_STEP).map_err(map_sqlite)?;
+        let progress = backup.progress();
+        let through = u64::try_from(progress.pagecount.saturating_sub(progress.remaining))
+            .map_err(|error| IndexStoreError::internal(BACKEND, error))?
+            .saturating_mul(page_bytes);
+        settle_written(&output_file, through).map_err(map_io)?;
+        release_read(&source_file, copied, through);
+        // Each page is read once and written once.
+        pace.spend(through.saturating_sub(copied).saturating_mul(2));
+        copied = through;
+        match step {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {}
+            other => {
+                return Err(IndexStoreError::internal(
+                    BACKEND,
+                    format!("mutation snapshot copy stopped: {other:?}"),
+                ));
+            }
+        }
+    }
+}
+
 fn hash_file(path: &Path) -> Result<String, IndexStoreError> {
-    let mut input = File::open(path).map_err(map_io)?;
+    let mut input = ColdReader::open_paced(path).map_err(map_io)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut input).map_err(map_io)?;
     Ok(hasher.finalize().to_hex().to_string())
