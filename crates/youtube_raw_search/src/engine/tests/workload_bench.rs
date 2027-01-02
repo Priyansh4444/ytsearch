@@ -12,6 +12,7 @@
 )]
 
 use super::*;
+use crate::format::write_varint;
 use std::io::Write;
 use std::time::Instant;
 

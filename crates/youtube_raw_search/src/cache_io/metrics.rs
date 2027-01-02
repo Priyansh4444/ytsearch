@@ -3,12 +3,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy)]
-pub(super) enum WriterClass {
-    General,
-    PostingShard,
-}
-
 #[derive(Clone, Copy, Default)]
 struct WriterMetrics {
     reclaims: u64,
@@ -23,8 +17,7 @@ struct WriterMetrics {
 
 #[derive(Clone, Copy, Default)]
 struct PublicationIoMetrics {
-    general: WriterMetrics,
-    posting_shard: WriterMetrics,
+    writer: WriterMetrics,
     reader_reclaims: u64,
     reader_advised_bytes: u64,
     reader_advise_nanos: u64,
@@ -63,22 +56,14 @@ impl Drop for PublicationIoMeasurement {
         tracing::info!(
             wall_ms = duration_millis(self.wall_started.elapsed()),
             thread_cpu_ms = thread_cpu_nanos.map(nanos_millis),
-            general_reclaims = metrics.general.reclaims,
-            general_advised_bytes = metrics.general.advised_bytes,
-            general_flush_ms = nanos_millis(metrics.general.flush_nanos),
-            general_sync_ms = nanos_millis(metrics.general.sync_nanos),
-            general_advise_ms = nanos_millis(metrics.general.advise_nanos),
-            general_seeks = metrics.general.seeks,
-            general_seek_flush_ms = nanos_millis(metrics.general.seek_flush_nanos),
-            general_seek_ms = nanos_millis(metrics.general.seek_nanos),
-            posting_reclaims = metrics.posting_shard.reclaims,
-            posting_advised_bytes = metrics.posting_shard.advised_bytes,
-            posting_flush_ms = nanos_millis(metrics.posting_shard.flush_nanos),
-            posting_sync_ms = nanos_millis(metrics.posting_shard.sync_nanos),
-            posting_advise_ms = nanos_millis(metrics.posting_shard.advise_nanos),
-            posting_seeks = metrics.posting_shard.seeks,
-            posting_seek_flush_ms = nanos_millis(metrics.posting_shard.seek_flush_nanos),
-            posting_seek_ms = nanos_millis(metrics.posting_shard.seek_nanos),
+            writer_reclaims = metrics.writer.reclaims,
+            writer_advised_bytes = metrics.writer.advised_bytes,
+            writer_flush_ms = nanos_millis(metrics.writer.flush_nanos),
+            writer_sync_ms = nanos_millis(metrics.writer.sync_nanos),
+            writer_advise_ms = nanos_millis(metrics.writer.advise_nanos),
+            writer_seeks = metrics.writer.seeks,
+            writer_seek_flush_ms = nanos_millis(metrics.writer.seek_flush_nanos),
+            writer_seek_ms = nanos_millis(metrics.writer.seek_nanos),
             reader_reclaims = metrics.reader_reclaims,
             reader_advised_bytes = metrics.reader_advised_bytes,
             reader_advise_ms = nanos_millis(metrics.reader_advise_nanos),
@@ -87,15 +72,9 @@ impl Drop for PublicationIoMeasurement {
     }
 }
 
-pub(super) fn record_writer(
-    class: WriterClass,
-    advised_bytes: u64,
-    flush: Duration,
-    sync: Duration,
-    advise: Duration,
-) {
+pub(super) fn record_writer(advised_bytes: u64, flush: Duration, sync: Duration, advise: Duration) {
     with_active(|metrics| {
-        let writer = metrics.writer(class);
+        let writer = &mut metrics.writer;
         writer.reclaims = writer.reclaims.saturating_add(1);
         writer.advised_bytes = writer.advised_bytes.saturating_add(advised_bytes);
         writer.flush_nanos = writer.flush_nanos.saturating_add(duration_nanos(flush));
@@ -114,9 +93,9 @@ pub(super) fn record_reader(advised_bytes: u64, advise: Duration) {
     });
 }
 
-pub(super) fn record_seek(class: WriterClass, flush: Duration, seek: Duration) {
+pub(super) fn record_seek(flush: Duration, seek: Duration) {
     with_active(|metrics| {
-        let writer = metrics.writer(class);
+        let writer = &mut metrics.writer;
         writer.seeks = writer.seeks.saturating_add(1);
         writer.seek_flush_nanos = writer
             .seek_flush_nanos
@@ -128,15 +107,6 @@ pub(super) fn record_seek(class: WriterClass, flush: Duration, seek: Duration) {
 /// Updates the current thread's metrics, if a measurement is active.
 fn with_active(update: impl FnOnce(&mut PublicationIoMetrics)) {
     ACTIVE_METRICS.with(|metrics| metrics.borrow_mut().as_mut().map(update));
-}
-
-impl PublicationIoMetrics {
-    fn writer(&mut self, class: WriterClass) -> &mut WriterMetrics {
-        match class {
-            WriterClass::General => &mut self.general,
-            WriterClass::PostingShard => &mut self.posting_shard,
-        }
-    }
 }
 
 fn duration_nanos(duration: Duration) -> u64 {

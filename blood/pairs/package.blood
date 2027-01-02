@@ -1,6 +1,0 @@
-/// Collects the neighbouring common words of every transcript line.
-Package {
-    name: "ytsearch.pairs"
-    src: "."
-    ffi: Ffi { symbols: ["ytsearch_pairs_*"] }
-}

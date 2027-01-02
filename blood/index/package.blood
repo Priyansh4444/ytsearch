@@ -1,0 +1,6 @@
+/// Builds the word and pair lists of an index from the texts of its lines.
+Package {
+    name: "ytsearch.index"
+    src: "."
+    ffi: Ffi { symbols: ["ytsearch_index_*"] }
+}

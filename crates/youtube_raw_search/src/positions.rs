@@ -1,34 +1,10 @@
-use crate::{
-    Error, Result,
-    format::{read_varint, write_varint},
-};
-
-/// Appends strictly increasing positions after the first position as deltas.
-///
-/// The first position remains in the existing hot sidecar. The cold stream
-/// stores no per-posting count because the posting frequency already provides
-/// it, avoiding a second integer and a second offset table per posting.
-pub(crate) fn write_remaining_positions(positions: &[u32], output: &mut Vec<u8>) -> Result<()> {
-    let Some((&first, remaining)) = positions.split_first() else {
-        return Err(Error::InvalidInput(
-            "a position list must not be empty".to_string(),
-        ));
-    };
-    let mut previous = first;
-    for &position in remaining {
-        let delta = position
-            .checked_sub(previous)
-            .filter(|delta| *delta > 0)
-            .ok_or_else(|| {
-                Error::InvalidInput("positions must be strictly increasing".to_string())
-            })?;
-        write_varint(delta, output);
-        previous = position;
-    }
-    Ok(())
-}
+use crate::{Error, Result, format::read_varint};
 
 /// Sequential decoder for one term/field cold-position range.
+///
+/// The range has the distances between the positions of each posting after the
+/// first one, which is in the hot sidecar. It stores no count, because the
+/// posting frequency already provides it.
 ///
 /// A cursor is intentionally tiny and borrows the memory-mapped bytes. Phrase
 /// queries can reuse one caller-owned scratch vector, while ordinary queries
@@ -117,13 +93,20 @@ impl<'a> PositionCursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::write_varint;
     use std::mem::size_of;
+
+    fn write_remaining_positions(positions: &[u32], output: &mut Vec<u8>) {
+        for two in positions.windows(2) {
+            write_varint(two[1].abs_diff(two[0]), output);
+        }
+    }
 
     #[test]
     fn position_deltas_round_trip_into_reused_scratch() {
         let expected = [2, 3, 4, 120, 121];
         let mut encoded = Vec::new();
-        write_remaining_positions(&expected, &mut encoded).unwrap();
+        write_remaining_positions(&expected, &mut encoded);
         assert_eq!(encoded, [1, 1, 116, 1]);
 
         let mut scratch = Vec::with_capacity(8);
@@ -147,8 +130,8 @@ mod tests {
         let first = [1, 4, 9];
         let second = [20, 21];
         let mut encoded = Vec::new();
-        write_remaining_positions(&first, &mut encoded).unwrap();
-        write_remaining_positions(&second, &mut encoded).unwrap();
+        write_remaining_positions(&first, &mut encoded);
+        write_remaining_positions(&second, &mut encoded);
 
         let mut cursor = PositionCursor::new(&encoded);
         let mut scratch = Vec::new();
@@ -161,10 +144,6 @@ mod tests {
 
     #[test]
     fn malformed_or_inconsistent_positions_fail_closed() {
-        for positions in [&[][..], &[1, 1], &[2, 1]] {
-            assert!(write_remaining_positions(positions, &mut Vec::new()).is_err());
-        }
-
         let mut scratch = Vec::new();
         let mut truncated = PositionCursor::new(&[0x80]);
         assert!(truncated.read_into(1, 2, &mut scratch).is_err());

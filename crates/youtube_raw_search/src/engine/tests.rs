@@ -1254,9 +1254,6 @@ fn grouped_totals_include_all_moments_beyond_the_return_window() {
 #[test]
 fn match_provenance_preserves_the_full_u32_document_space() {
     assert_eq!(std::mem::size_of::<DocMatch>(), 12);
-    // The extra four bytes are build-only spool coordinates. Query candidates
-    // stay fixed-width while rank flags no longer steal bits from document IDs.
-    assert_eq!(std::mem::size_of::<BuildPosting>(), 12);
     let mut transcript = DocMatch::new(u32::MAX, 1.0, true);
     assert_eq!(transcript.document(), u32::MAX);
     assert!(transcript.matches_text());

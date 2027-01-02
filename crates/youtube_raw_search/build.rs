@@ -1,9 +1,9 @@
-//! Builds the Blood packages this crate links: the moment count in `blood/moments`
-//! and the pair lists in `blood/pairs`.
+//! Builds the Blood packages this crate links: the lists of an index in `blood/index`
+//! and the moment count in `blood/moments`.
 
 use std::{env, error::Error, path::PathBuf, process::Command};
 
-const PACKAGES: [&str; 2] = ["moments", "pairs"];
+const PACKAGES: [&str; 2] = ["index", "moments"];
 
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../..");

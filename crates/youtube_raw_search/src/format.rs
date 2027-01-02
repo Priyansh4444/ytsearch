@@ -6,7 +6,6 @@ pub const LEXICON_MAGIC: &[u8; 8] = b"RAWLEX01";
 pub const POSTINGS_MAGIC: &[u8; 8] = b"RAWPOS02";
 pub const POSITIONS_MAGIC: &[u8; 8] = b"RAWLOC02";
 pub const FULL_POSITIONS_MAGIC: &[u8; 8] = b"RAWFUL01";
-pub const POSITION_SPOOL_MAGIC: &[u8; 8] = b"RAWSPL01";
 pub const DOCUMENTS_MAGIC: &[u8; 8] = b"RAWDOC02";
 pub const METADATA_MAGIC: &[u8; 8] = b"RAWMET03";
 pub const FUZZY_MAGIC: &[u8; 8] = b"RAWFUZ01";
