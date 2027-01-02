@@ -1,0 +1,72 @@
+/// Expected JSON is written by hand from the tape layout, not from this encoder.
+namespace ytsearch.json
+
+priv fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn encode(tape: [u8]) -> Option<str> {
+    let out: Vec<u8> = Vec.filled(256, 0u8)
+    match serialize(tape, mut out) {
+        .Ok(n) => try { .Some(std.text.from_utf8_slice(out.view_of()[0..n])?) } catch { std.Malformed { .. } => .None }
+        .Need(_) => .None
+        .Bad => .None
+    }
+}
+
+test "scalars match serde_json compact form" {
+    assert encode([0]) == .Some("null")
+    assert encode([1]) == .Some("false")
+    assert encode([2]) == .Some("true")
+    assert encode([3, 1, 0, 0, 0, 0, 0, 0, 0]) == .Some("1")
+    assert encode([4, 255, 255, 255, 255, 255, 255, 255, 255]) == .Some("18446744073709551615")
+}
+
+test "strings escape like serde_json" {
+    // TAG_STRING, len 3, a " b
+    assert encode([6, 3, 0, 0, 0, 'a', '"', 'b']) == .Some("\"a\\\"b\"")
+    assert encode([6, 1, 0, 0, 0, 0]) == .Some("\"\\u0000\"")
+    assert encode([6, 1, 0, 0, 0, 10]) == .Some("\"\\n\"")
+}
+
+test "arrays and objects" {
+    // [true, null]
+    assert encode([7, 2, 0, 0, 0, 2, 0]) == .Some("[true,null]")
+    // {"a":1}
+    assert encode([8, 1, 0, 0, 0, 6, 1, 0, 0, 0, 'a', 3, 1, 0, 0, 0, 0, 0, 0, 0]) == .Some("{\"a\":1}")
+    // {"a":1,"b":2} — comma belongs before the second key, not after its colon
+    assert encode([
+        8, 2, 0, 0, 0,
+        6, 1, 0, 0, 0, 'a', 3, 1, 0, 0, 0, 0, 0, 0, 0,
+        6, 1, 0, 0, 0, 'b', 3, 2, 0, 0, 0, 0, 0, 0, 0,
+    ]) == .Some("{\"a\":1,\"b\":2}")
+    assert encode([7, 0, 0, 0, 0]) == .Some("[]")
+    assert encode([8, 0, 0, 0, 0]) == .Some("{}")
+}
+
+test "rejects truncated, leftover, invalid utf-8 and non-string keys" {
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    assert serialize([6, 2, 0, 0, 0, 'a'], mut out) is .Bad
+    assert serialize([0, 0], mut out) is .Bad
+    assert serialize([6, 1, 0, 0, 0, 255], mut out) is .Bad
+    // object whose key is null
+    assert serialize([8, 1, 0, 0, 0, 0, 0], mut out) is .Bad
+    assert serialize([], mut out) is .Bad
+}
+
+test "reports the needed length when the buffer is short" {
+    let out: Vec<u8> = Vec.filled(1, 0u8)
+    assert serialize([0], mut out) is .Need(4)
+}
+
+test "integers, floats and i64 min" {
+    // i64::MIN
+    assert encode([3, 0, 0, 0, 0, 0, 0, 0, 128]) == .Some("-9223372036854775808")
+    assert encode([3, 255, 255, 255, 255, 255, 255, 255, 127]) == .Some("9223372036854775807")
+    // TAG_F64, len 3, "1.0"
+    assert encode([5, 3, 0, 0, 0, '1', '.', '0']) == .Some("1.0")
+    assert encode([5, 4, 0, 0, 0, '-', '0', '.', '0']) == .Some("-0.0")
+}
+
+test "object values may be strings" {
+    // {"a":"b"}
+    assert encode([8, 1, 0, 0, 0, 6, 1, 0, 0, 0, 'a', 6, 1, 0, 0, 0, 'b']) == .Some("{\"a\":\"b\"}")
+}
