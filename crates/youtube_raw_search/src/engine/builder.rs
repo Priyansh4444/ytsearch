@@ -1,5 +1,6 @@
 use super::byte_column;
 use super::document_store::{DocumentStoreWriter, Line, for_each_text};
+use super::pairs::{CommonWords, PairCollector};
 use super::postings::encode_postings;
 use super::*;
 use serde_json::Map;
@@ -68,7 +69,6 @@ struct SpoolDirectory {
 struct ShardSpoolWriter {
     directory: PathBuf,
     outputs: Vec<Option<ColdWriter>>,
-    key_scratch: Vec<u8>,
 }
 
 impl SpoolDirectory {
@@ -100,7 +100,6 @@ impl ShardSpoolWriter {
         Ok(Self {
             directory: directory.to_path_buf(),
             outputs: (0..POSTING_SHARDS).map(|_| None).collect(),
-            key_scratch: Vec::new(),
         })
     }
 
@@ -120,33 +119,6 @@ impl ShardSpoolWriter {
             self.outputs[shard].as_mut().expect("posting shard exists"),
             term,
             posting,
-            field,
-        )
-    }
-
-    fn append_bigram(
-        &mut self,
-        left: &str,
-        right: &str,
-        id: u32,
-        earliest_end_offset: u32,
-        field: IndexedField,
-    ) -> Result<()> {
-        self.key_scratch.clear();
-        self.key_scratch.extend_from_slice(left.as_bytes());
-        self.key_scratch.push(0);
-        self.key_scratch.extend_from_slice(right.as_bytes());
-        let shard = usize::from(self.key_scratch[0]);
-        if self.outputs[shard].is_none() {
-            self.outputs[shard] = Some(ColdWriter::create_posting_shard(
-                &self.directory.join(format!("{shard:03}.bin")),
-            )?);
-        }
-        write_spool_bigram(
-            self.outputs[shard].as_mut().expect("bigram shard exists"),
-            &self.key_scratch,
-            id,
-            earliest_end_offset,
             field,
         )
     }
@@ -402,44 +374,7 @@ where
     drop(position_spool);
     fs::remove_file(&position_spool_path)?;
 
-    // Bigram records used to be emitted alongside unigram records. On the
-    // production corpus that kept a 3 GiB bigram spool alive at the same time
-    // as the 2.6 GiB posting spool. Replaying the compressed document store
-    // after the lexicon is complete makes those temporary lifetimes disjoint.
-    let bigram_spool = SpoolDirectory::create(index_path.join(BIGRAM_SPOOL_DIRECTORY))?;
-    let mut bigram_spool_writer = ShardSpoolWriter::create(bigram_spool.path())?;
-    let covered_terms = lexicon
-        .iter()
-        .filter(|entry| safe_document_frequency((0, entry)) > bigram_document_minimum())
-        .map(|entry| entry.term.as_str())
-        .collect::<HashSet<_>>();
-    for (video, metadata) in videos.iter().enumerate() {
-        append_value_bigrams(
-            &metadata.title,
-            video as u32,
-            IndexedField::Title,
-            &mut bigram_spool_writer,
-            &covered_terms,
-        )?;
-    }
-    for_each_text(index_path, |document, text| {
-        append_value_bigrams(
-            text,
-            document,
-            IndexedField::Text,
-            &mut bigram_spool_writer,
-            &covered_terms,
-        )
-    })?;
-    bigram_spool_writer.finish()?;
-    write_bigram_indexes(
-        index_path,
-        bigram_spool.path(),
-        &lexicon,
-        document_count,
-        videos.len() as u32,
-    )?;
-    drop(bigram_spool);
+    write_pair_indexes(index_path, &lexicon, &videos, document_count)?;
     let term_count = lexicon.len();
 
     let average_document_tokens = if document_count == 0 {
@@ -671,10 +606,6 @@ fn refine_posting_shards(directory: &Path) -> Result<Vec<PathBuf>> {
     refine_spool_shards::<SpoolPosting>(directory)
 }
 
-fn refine_bigram_shards(directory: &Path, maximum_bytes: u64) -> Result<Vec<PathBuf>> {
-    refine_spool_shards_with_limit::<SpoolBigram>(directory, maximum_bytes)
-}
-
 fn refine_spool_shards<R: ShardRecord>(directory: &Path) -> Result<Vec<PathBuf>> {
     refine_spool_shards_with_limit::<R>(directory, MAX_POSTING_SHARD_BYTES)
 }
@@ -759,9 +690,8 @@ fn refine_spool_shard<R: ShardRecord>(
         if children.len() == 1 {
             let child = children.pop().expect("one refined child");
             if all_same_key {
-                // A complete key cannot be partitioned further. The caller
-                // streams this one oversized posting list without decoding it
-                // into a corpus-sized allocation.
+                // A complete key cannot be partitioned further, so this shard
+                // stays above the limit.
                 output_paths.push(child);
             } else {
                 if common_prefix_length <= depth {
@@ -789,13 +719,6 @@ struct SpoolPosting {
     field: IndexedField,
 }
 
-struct SpoolBigram {
-    key: Vec<u8>,
-    id: u32,
-    earliest_end_offset: u32,
-    field: IndexedField,
-}
-
 trait ShardRecord: Sized {
     fn key(&self) -> &[u8];
     fn read(input: &mut dyn Read) -> Result<Option<Self>>;
@@ -813,26 +736,6 @@ impl ShardRecord for SpoolPosting {
 
     fn write(&self, output: &mut dyn Write) -> Result<()> {
         write_spool_posting(output, &self.term, self.posting, self.field)
-    }
-}
-
-impl ShardRecord for SpoolBigram {
-    fn key(&self) -> &[u8] {
-        &self.key
-    }
-
-    fn read(input: &mut dyn Read) -> Result<Option<Self>> {
-        read_spool_bigram(input)
-    }
-
-    fn write(&self, output: &mut dyn Write) -> Result<()> {
-        write_spool_bigram(
-            output,
-            &self.key,
-            self.id,
-            self.earliest_end_offset,
-            self.field,
-        )
     }
 }
 
@@ -900,81 +803,6 @@ fn read_spool_posting(input: &mut (impl Read + ?Sized)) -> Result<Option<SpoolPo
     }))
 }
 
-fn write_spool_bigram(
-    output: &mut (impl Write + ?Sized),
-    key: &[u8],
-    id: u32,
-    earliest_end_offset: u32,
-    field: IndexedField,
-) -> Result<()> {
-    let key_length = u16::try_from(key.len())
-        .map_err(|_| Error::InvalidInput("bigram key exceeds 65,535 bytes".to_string()))?;
-    if earliest_end_offset == 0 {
-        return Err(Error::InvalidInput(
-            "bigram end offsets must be positive".to_string(),
-        ));
-    }
-    output.write_all(&key_length.to_le_bytes())?;
-    output.write_all(key)?;
-    output.write_all(&[field as u8])?;
-    output.write_all(&id.to_le_bytes())?;
-    output.write_all(&earliest_end_offset.to_le_bytes())?;
-    Ok(())
-}
-
-fn read_spool_bigram(input: &mut (impl Read + ?Sized)) -> Result<Option<SpoolBigram>> {
-    let mut length_bytes = [0_u8; 2];
-    if input.read(&mut length_bytes[..1])? == 0 {
-        return Ok(None);
-    }
-    input.read_exact(&mut length_bytes[1..])?;
-    let length = usize::from(u16::from_le_bytes(length_bytes));
-    if length < 3 {
-        return Err(Error::Corrupt(
-            "bigram shard contains an invalid key".to_string(),
-        ));
-    }
-    let mut key = vec![0_u8; length];
-    input.read_exact(&mut key)?;
-    let Some(separator) = key.iter().position(|byte| *byte == 0) else {
-        return Err(Error::Corrupt(
-            "bigram shard key is missing its separator".to_string(),
-        ));
-    };
-    if separator == 0
-        || separator + 1 == key.len()
-        || key[separator + 1..].contains(&0)
-        || std::str::from_utf8(&key[..separator]).is_err()
-        || std::str::from_utf8(&key[separator + 1..]).is_err()
-    {
-        return Err(Error::Corrupt("bigram shard key is malformed".to_string()));
-    }
-    let mut encoded = [0_u8; 9];
-    input.read_exact(&mut encoded)?;
-    let field = match encoded[0] {
-        0 => IndexedField::Text,
-        1 => IndexedField::Title,
-        _ => {
-            return Err(Error::Corrupt(
-                "bigram shard field discriminator is invalid".to_string(),
-            ));
-        }
-    };
-    let earliest_end_offset =
-        u32::from_le_bytes(encoded[5..9].try_into().expect("bigram end offset bytes"));
-    if earliest_end_offset == 0 {
-        return Err(Error::Corrupt(
-            "bigram shard end offset is zero".to_string(),
-        ));
-    }
-    Ok(Some(SpoolBigram {
-        key,
-        id: u32::from_le_bytes(encoded[1..5].try_into().expect("bigram id bytes")),
-        earliest_end_offset,
-        field,
-    }))
-}
-
 fn read_posting_shard(path: &Path) -> Result<HashMap<String, TermBuild>> {
     let mut input = BufReader::new(ColdReader::open(path)?);
     let mut terms = HashMap::<String, TermBuild>::new();
@@ -988,285 +816,44 @@ fn read_posting_shard(path: &Path) -> Result<HashMap<String, TermBuild>> {
     Ok(terms)
 }
 
-#[derive(Default)]
-struct BigramBuild {
-    text: Vec<bigram::BigramPosting>,
-    title: Vec<bigram::BigramPosting>,
-}
-
-struct ResolvedBigramKey<'a> {
-    encoded: bigram::BigramKey,
-    left: (u32, &'a LexiconBuildEntry),
-    right: (u32, &'a LexiconBuildEntry),
-}
-
-fn write_bigram_indexes(
+/// Writes the pair indexes of the titles and the lines. Pairs need the complete
+/// lexicon, so the stored texts are read again. The pairs of titles and lines
+/// are never on disk at once, nor with the posting spool.
+fn write_pair_indexes(
     index_path: &Path,
-    spool_directory: &Path,
     lexicon: &[LexiconBuildEntry],
+    videos: &[VideoMeta],
     documents: u32,
-    videos: u32,
 ) -> Result<()> {
-    write_bigram_indexes_with_threshold(
-        index_path,
-        spool_directory,
-        lexicon,
-        documents,
-        videos,
-        bigram_document_minimum(),
-        MAX_BIGRAM_SHARD_BYTES,
-    )
-}
-
-fn write_bigram_indexes_with_threshold(
-    index_path: &Path,
-    spool_directory: &Path,
-    lexicon: &[LexiconBuildEntry],
-    documents: u32,
-    videos: u32,
-    minimum_term_documents: u32,
-    maximum_shard_bytes: u64,
-) -> Result<()> {
-    let shard_paths = refine_bigram_shards(spool_directory, maximum_shard_bytes)?;
-    let covered_terms = lexicon
+    let common = lexicon
         .iter()
-        .enumerate()
-        .filter_map(|(term, entry)| {
-            (safe_document_frequency((term as u32, entry)) > minimum_term_documents)
-                .then_some(term as u32)
-        })
-        .collect::<Vec<_>>();
-    let mut text = bigram::BigramIndexWriter::create(
-        &index_path.join(bigram::TEXT_BIGRAM_FILE),
-        documents.max(1),
-        &covered_terms,
-    )?;
-    let mut title = bigram::BigramIndexWriter::create(
-        &index_path.join(bigram::TITLE_BIGRAM_FILE),
-        videos.max(1),
-        &covered_terms,
-    )?;
-    for path in shard_paths {
-        if fs::metadata(&path)?.len() > maximum_shard_bytes {
-            write_oversized_bigram_shard(
-                &path,
-                lexicon,
-                minimum_term_documents,
-                &mut text,
-                &mut title,
-            )?;
-            continue;
-        }
-        let mut pairs = read_bigram_shard(&path)?.into_iter().collect::<Vec<_>>();
-        pairs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        for (key, mut postings) in pairs {
-            let pair = resolve_bigram_key(lexicon, &key)?;
-            if safe_document_frequency(pair.left) <= minimum_term_documents
-                || safe_document_frequency(pair.right) <= minimum_term_documents
-            {
-                continue;
-            }
-            coalesce_bigram_postings(&mut postings.text)?;
-            if !postings.text.is_empty() {
-                text.append(pair.encoded, &postings.text)?;
-            }
-            coalesce_bigram_postings(&mut postings.title)?;
-            if !postings.title.is_empty() {
-                title.append(pair.encoded, &postings.title)?;
-            }
-        }
+        .zip(0_u32..)
+        .filter(|(entry, _)| safe_document_frequency(entry) > bigram_document_minimum())
+        .map(|(entry, term)| (term, entry.term.as_str()));
+    let common = CommonWords::new(common)?;
+    let spool_path = index_path.join(BIGRAM_SPOOL_DIRECTORY);
+
+    let spool = SpoolDirectory::create(spool_path.clone())?;
+    let mut titles = PairCollector::new(&common, spool.path());
+    let mut video_count = 0_u32;
+    for video in videos {
+        titles.add(&video.title, video_count)?;
+        video_count = video_count.saturating_add(1);
     }
-    text.finish()?;
-    title.finish()?;
-    Ok(())
+    let path = index_path.join(bigram::TITLE_BIGRAM_FILE);
+    titles.finish(&path, video_count.max(1))?;
+    drop(spool);
+
+    let spool = SpoolDirectory::create(spool_path)?;
+    let mut texts = PairCollector::new(&common, spool.path());
+    for_each_text(index_path, |document, text| texts.add(text, document))?;
+    let path = index_path.join(bigram::TEXT_BIGRAM_FILE);
+    texts.finish(&path, documents.max(1))
 }
 
-fn write_oversized_bigram_shard(
-    path: &Path,
-    lexicon: &[LexiconBuildEntry],
-    minimum_term_documents: u32,
-    text: &mut bigram::BigramIndexWriter,
-    title: &mut bigram::BigramIndexWriter,
-) -> Result<()> {
-    let mut input = BufReader::new(ColdReader::open(path)?);
-    let first = read_spool_bigram(&mut input)?
-        .ok_or_else(|| Error::Corrupt("oversized bigram shard contains no records".to_string()))?;
-    let expected_key = first.key;
-    let pair = resolve_bigram_key(lexicon, &expected_key)?;
-    let retained = safe_document_frequency(pair.left) > minimum_term_documents
-        && safe_document_frequency(pair.right) > minimum_term_documents;
-
-    // Refinement can no longer split an oversized leaf only when all records
-    // have the same complete key. Read the leaf once per field so each posting
-    // list is coalesced in document order. Its encoding depends on how many
-    // postings it has, so they are held in memory, 8 bytes each: 8.5 MB for the
-    // largest pair of the corpus of 2027-01-01. The iterator also validates the
-    // exact-key invariant.
-    let text_postings =
-        CoalescedBigramShardPostings::open(path, expected_key.clone(), IndexedField::Text)?;
-    let text_postings = text_postings.collect::<Result<Vec<_>>>()?;
-    if retained && !text_postings.is_empty() {
-        text.append(pair.encoded, &text_postings)?;
-    }
-
-    let title_postings =
-        CoalescedBigramShardPostings::open(path, expected_key, IndexedField::Title)?;
-    let title_postings = title_postings.collect::<Result<Vec<_>>>()?;
-    if retained && !title_postings.is_empty() {
-        title.append(pair.encoded, &title_postings)?;
-    }
-    Ok(())
-}
-
-struct CoalescedBigramShardPostings {
-    input: BufReader<ColdReader>,
-    expected_key: Vec<u8>,
-    field: IndexedField,
-    pending: Option<bigram::BigramPosting>,
-    finished: bool,
-}
-
-impl CoalescedBigramShardPostings {
-    fn open(path: &Path, expected_key: Vec<u8>, field: IndexedField) -> Result<Self> {
-        Ok(Self {
-            input: BufReader::new(ColdReader::open(path)?),
-            expected_key,
-            field,
-            pending: None,
-            finished: false,
-        })
-    }
-
-    fn fail(&mut self, message: &str) -> Option<Result<bigram::BigramPosting>> {
-        self.finished = true;
-        Some(Err(Error::Corrupt(message.to_string())))
-    }
-}
-
-impl Iterator for CoalescedBigramShardPostings {
-    type Item = Result<bigram::BigramPosting>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.finished {
-            return None;
-        }
-        loop {
-            let record = match read_spool_bigram(&mut self.input) {
-                Ok(Some(record)) => record,
-                Ok(None) => {
-                    self.finished = true;
-                    return self.pending.take().map(Ok);
-                }
-                Err(error) => {
-                    self.finished = true;
-                    return Some(Err(error));
-                }
-            };
-            if record.key != self.expected_key {
-                return self.fail("oversized bigram shard contains more than one key");
-            }
-            if record.field != self.field {
-                continue;
-            }
-            let candidate = bigram::BigramPosting {
-                document: record.id,
-                earliest_end_offset: record.earliest_end_offset,
-            };
-            let Some(previous) = self.pending.as_mut() else {
-                self.pending = Some(candidate);
-                continue;
-            };
-            if candidate.document < previous.document {
-                return self.fail("bigram spool identifiers are not monotonic");
-            }
-            if candidate.document == previous.document {
-                previous.earliest_end_offset = previous
-                    .earliest_end_offset
-                    .min(candidate.earliest_end_offset);
-                continue;
-            }
-            return Some(Ok(self
-                .pending
-                .replace(candidate)
-                .expect("pending posting")));
-        }
-    }
-}
-
-fn read_bigram_shard(path: &Path) -> Result<HashMap<Vec<u8>, BigramBuild>> {
-    let mut input = BufReader::new(ColdReader::open(path)?);
-    let mut pairs = HashMap::<Vec<u8>, BigramBuild>::new();
-    while let Some(record) = read_spool_bigram(&mut input)? {
-        let postings = pairs.entry(record.key).or_default();
-        let posting = bigram::BigramPosting {
-            document: record.id,
-            earliest_end_offset: record.earliest_end_offset,
-        };
-        match record.field {
-            IndexedField::Text => postings.text.push(posting),
-            IndexedField::Title => postings.title.push(posting),
-        }
-    }
-    Ok(pairs)
-}
-
-fn resolve_bigram_key<'a>(
-    lexicon: &'a [LexiconBuildEntry],
-    key: &[u8],
-) -> Result<ResolvedBigramKey<'a>> {
-    let separator = key
-        .iter()
-        .position(|byte| *byte == 0)
-        .ok_or_else(|| Error::Corrupt("bigram key has no separator".to_string()))?;
-    let left = resolve_bigram_term(lexicon, &key[..separator])?;
-    let right = resolve_bigram_term(lexicon, &key[separator + 1..])?;
-    Ok(ResolvedBigramKey {
-        encoded: bigram::BigramKey::new(left.0, right.0),
-        left,
-        right,
-    })
-}
-
-fn resolve_bigram_term<'a>(
-    lexicon: &'a [LexiconBuildEntry],
-    term: &[u8],
-) -> Result<(u32, &'a LexiconBuildEntry)> {
-    let index = lexicon
-        .binary_search_by(|entry| entry.term.as_bytes().cmp(term))
-        .map_err(|_| Error::Corrupt("bigram term is missing from the lexicon".to_string()))?;
-    Ok((index as u32, &lexicon[index]))
-}
-
-fn safe_document_frequency(term: (u32, &LexiconBuildEntry)) -> u32 {
-    term.1
-        .text_frequency
-        .saturating_add(term.1.fuzzy_title_frequency)
-}
-
-fn coalesce_bigram_postings(postings: &mut Vec<bigram::BigramPosting>) -> Result<()> {
-    if postings.is_empty() {
-        return Ok(());
-    }
-    let mut output = 1_usize;
-    for input in 1..postings.len() {
-        let previous = postings[output - 1];
-        let candidate = postings[input];
-        if candidate.document < previous.document {
-            return Err(Error::Corrupt(
-                "bigram spool identifiers are not monotonic".to_string(),
-            ));
-        }
-        if candidate.document == previous.document {
-            postings[output - 1].earliest_end_offset = previous
-                .earliest_end_offset
-                .min(candidate.earliest_end_offset);
-            continue;
-        }
-        postings[output] = candidate;
-        output += 1;
-    }
-    postings.truncate(output);
-    Ok(())
+const fn safe_document_frequency(term: &LexiconBuildEntry) -> u32 {
+    term.text_frequency
+        .saturating_add(term.fuzzy_title_frequency)
 }
 
 fn write_position_lists(
@@ -1383,7 +970,7 @@ fn record_token(counts: &mut TokenCounts, token: &str, position: &mut u32) -> Re
 
 /// Visits each lowercased alphanumeric run. One buffer serves every token,
 /// so the walk itself allocates only when a token outgrows the longest so far.
-fn for_each_token(value: &str, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
+pub(super) fn for_each_token(value: &str, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
     let mut token = String::new();
     for character in value.chars() {
         if character.is_ascii_alphanumeric() {
@@ -1401,32 +988,6 @@ fn for_each_token(value: &str, mut visit: impl FnMut(&str) -> Result<()>) -> Res
     Ok(())
 }
 
-fn append_value_bigrams(
-    value: &str,
-    id: u32,
-    field: IndexedField,
-    output: &mut ShardSpoolWriter,
-    covered_terms: &HashSet<&str>,
-) -> Result<()> {
-    // The previous token, copied into one reused buffer.
-    let mut previous = String::new();
-    let mut position = 0_u32;
-    for_each_token(value, |token| {
-        if !previous.is_empty()
-            && covered_terms.contains(previous.as_str())
-            && covered_terms.contains(token)
-        {
-            output.append_bigram(&previous, token, id, position, field)?;
-        }
-        previous.clear();
-        previous.push_str(token);
-        position = position
-            .checked_add(1)
-            .ok_or_else(|| Error::InvalidInput("one field exceeds 4 billion tokens".to_string()))?;
-        Ok(())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,35 +1001,6 @@ mod tests {
             position_length: 13,
             frequency: 17,
         }
-    }
-
-    #[test]
-    fn bigram_prefilter_preserves_adjacency_and_original_offsets() {
-        let directory = tempdir().unwrap();
-        let mut spool = ShardSpoolWriter::create(directory.path()).unwrap();
-        let covered = HashSet::from(["the", "and"]);
-        append_value_bigrams(
-            "THE rare and the and",
-            7,
-            IndexedField::Text,
-            &mut spool,
-            &covered,
-        )
-        .unwrap();
-        spool.finish().unwrap();
-        let mut records = Vec::new();
-        for path in fs::read_dir(directory.path()).unwrap() {
-            let mut input = BufReader::new(File::open(path.unwrap().path()).unwrap());
-            while let Some(record) = read_spool_bigram(&mut input).unwrap() {
-                assert_eq!(record.id, 7);
-                records.push((record.key, record.earliest_end_offset));
-            }
-        }
-        records.sort_unstable();
-        assert_eq!(
-            records,
-            vec![(b"and\0the".to_vec(), 3), (b"the\0and".to_vec(), 4)]
-        );
     }
 
     #[test]
@@ -1496,181 +1028,59 @@ mod tests {
         ));
     }
 
-    fn lexicon_entry(term: &str, frequency: u32) -> LexiconBuildEntry {
-        LexiconBuildEntry {
-            term: term.to_string(),
-            text_offset: 0,
-            text_length: 0,
-            text_frequency: frequency,
-            title_offset: 0,
-            title_length: 0,
-            title_frequency: 0,
-            fuzzy_title_frequency: 0,
+    /// The terms of each shard after splitting a spool of these postings.
+    fn split_shards(terms: &[&str], limit: u64) -> Vec<Vec<String>> {
+        let directory = tempdir().unwrap();
+        let mut writer = ShardSpoolWriter::create(directory.path()).unwrap();
+        for term in terms {
+            writer
+                .append_posting(term, posting(), IndexedField::Text)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let paths =
+            refine_spool_shards_with_limit::<SpoolPosting>(directory.path(), limit).unwrap();
+        let mut shards = Vec::new();
+        for path in paths {
+            let length = fs::metadata(&path).unwrap().len();
+            let mut input = BufReader::new(File::open(path).unwrap());
+            let mut shard = Vec::new();
+            while let Some(record) = read_spool_posting(&mut input).unwrap() {
+                shard.push(record.term);
+            }
+            assert!(length <= limit || shard.iter().all(|term| *term == shard[0]));
+            shards.push(shard);
+        }
+        shards
+    }
+
+    #[test]
+    fn large_shards_split_into_ascending_terms_within_the_limit() {
+        let terms = (0..100).map(|index| format!("left{:03}", index * 37 % 100));
+        let terms = terms.collect::<Vec<_>>();
+        let terms = terms.iter().map(String::as_str).collect::<Vec<_>>();
+        let shards = split_shards(&terms, 128);
+        assert!(shards.len() > 20, "{} shards", shards.len());
+        assert_eq!(shards.concat().len(), terms.len());
+        // A shard may mix its terms, but all of them come before the next one's.
+        for two in shards.windows(2) {
+            assert!(two[0].iter().max() < two[1].iter().min());
         }
     }
 
     #[test]
-    fn selective_bigram_merge_keeps_earliest_offsets_for_text_and_titles() {
-        let root = tempdir().unwrap();
-        let spool = SpoolDirectory::create(root.path().join("spool")).unwrap();
-        let mut writer = ShardSpoolWriter::create(spool.path()).unwrap();
-        for (id, offset, field) in [
-            (3, 5, IndexedField::Text),
-            (3, 2, IndexedField::Text),
-            (8, 4, IndexedField::Text),
-            (1, 3, IndexedField::Title),
-        ] {
-            writer
-                .append_bigram("alpha", "beta", id, offset, field)
-                .unwrap();
-        }
-        writer.finish().unwrap();
-        let output = root.path().join("index");
-        fs::create_dir(&output).unwrap();
-        let lexicon = [lexicon_entry("alpha", 1), lexicon_entry("beta", 1)];
-        write_bigram_indexes_with_threshold(
-            &output,
-            spool.path(),
-            &lexicon,
-            16,
-            4,
-            0,
-            MAX_BIGRAM_SHARD_BYTES,
-        )
-        .unwrap();
-
-        let text = bigram::BigramIndex::open(&output.join(bigram::TEXT_BIGRAM_FILE)).unwrap();
+    fn one_term_above_the_limit_stays_whole_after_a_long_common_prefix() {
+        let common = "a".repeat(30_000);
+        let (left, right) = (format!("{common}x"), format!("{common}y"));
+        let shards = split_shards(&[&right, &left, &right, &common, &left], 128);
         assert_eq!(
-            text.lookup(bigram::BigramKey::new(0, 1)).unwrap(),
+            shards,
             [
-                bigram::BigramPosting {
-                    document: 3,
-                    earliest_end_offset: 2,
-                },
-                bigram::BigramPosting {
-                    document: 8,
-                    earliest_end_offset: 4,
-                },
+                vec![common],
+                vec![left.clone(), left],
+                vec![right.clone(), right]
             ]
         );
-        let title = bigram::BigramIndex::open(&output.join(bigram::TITLE_BIGRAM_FILE)).unwrap();
-        assert_eq!(
-            title.lookup(bigram::BigramKey::new(0, 1)).unwrap(),
-            [bigram::BigramPosting {
-                document: 1,
-                earliest_end_offset: 3,
-            }]
-        );
-    }
-
-    #[test]
-    fn recursive_pair_runs_respect_the_configured_memory_bound() {
-        let root = tempdir().unwrap();
-        let spool = SpoolDirectory::create(root.path().join("spool")).unwrap();
-        let mut writer = ShardSpoolWriter::create(spool.path()).unwrap();
-        for index in 0..100_u32 {
-            writer
-                .append_bigram(
-                    &format!("left{index:03}"),
-                    "right",
-                    index,
-                    1,
-                    IndexedField::Text,
-                )
-                .unwrap();
-        }
-        writer.finish().unwrap();
-        let limit = 128_u64;
-        let paths = refine_spool_shards_with_limit::<SpoolBigram>(spool.path(), limit).unwrap();
-        assert!(paths.len() > 1);
-        assert!(
-            paths
-                .iter()
-                .all(|path| fs::metadata(path).unwrap().len() <= limit)
-        );
-    }
-
-    #[test]
-    fn oversized_single_pair_streams_and_coalesces_without_a_decoded_run() {
-        let root = tempdir().unwrap();
-        let spool = SpoolDirectory::create(root.path().join("spool")).unwrap();
-        let mut writer = ShardSpoolWriter::create(spool.path()).unwrap();
-        for id in 0..100_u32 {
-            writer
-                .append_bigram("alpha", "beta", id, 9, IndexedField::Text)
-                .unwrap();
-            if id < 20 {
-                writer
-                    .append_bigram("alpha", "beta", id, 7, IndexedField::Title)
-                    .unwrap();
-            }
-            if id == 42 {
-                writer
-                    .append_bigram("alpha", "beta", id, 2, IndexedField::Text)
-                    .unwrap();
-            }
-        }
-        writer.finish().unwrap();
-
-        let output = root.path().join("index");
-        fs::create_dir(&output).unwrap();
-        let lexicon = [lexicon_entry("alpha", 100), lexicon_entry("beta", 100)];
-        let shard_limit = 128;
-        write_bigram_indexes_with_threshold(
-            &output,
-            spool.path(),
-            &lexicon,
-            100,
-            20,
-            0,
-            shard_limit,
-        )
-        .unwrap();
-
-        let text = bigram::BigramIndex::open(&output.join(bigram::TEXT_BIGRAM_FILE)).unwrap();
-        let postings = text.lookup(bigram::BigramKey::new(0, 1)).unwrap();
-        assert_eq!(postings.len(), 100);
-        assert_eq!(postings[42].earliest_end_offset, 2);
-        let title = bigram::BigramIndex::open(&output.join(bigram::TITLE_BIGRAM_FILE)).unwrap();
-        assert_eq!(
-            title.lookup(bigram::BigramKey::new(0, 1)).unwrap().len(),
-            20
-        );
-    }
-
-    #[test]
-    fn oversized_long_pairs_skip_common_prefixes_without_recursive_rewrites() {
-        let root = tempdir().unwrap();
-        let spool = SpoolDirectory::create(root.path().join("spool")).unwrap();
-        let mut writer = ShardSpoolWriter::create(spool.path()).unwrap();
-        let common = "a".repeat(30_000);
-        let left = [format!("{common}x"), format!("{common}y")];
-        for id in 0..4_u32 {
-            for term in &left {
-                writer
-                    .append_bigram(term, "beta", id, 1, IndexedField::Text)
-                    .unwrap();
-            }
-        }
-        writer.finish().unwrap();
-
-        let paths = refine_spool_shards_with_limit::<SpoolBigram>(spool.path(), 128).unwrap();
-        assert_eq!(paths.len(), 2);
-        for (path, term) in paths.iter().zip(&left) {
-            assert!(fs::metadata(path).unwrap().len() > 128);
-            assert_eq!(
-                CoalescedBigramShardPostings::open(
-                    path,
-                    format!("{term}\0beta").into_bytes(),
-                    IndexedField::Text,
-                )
-                .unwrap()
-                .collect::<Result<Vec<_>>>()
-                .unwrap()
-                .len(),
-                4
-            );
-        }
     }
 
     #[test]

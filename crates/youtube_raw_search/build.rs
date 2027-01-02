@@ -1,15 +1,14 @@
-//! Builds the moment count in `blood/moments` into the static library this crate links.
+//! Builds the Blood packages this crate links: the moment count in `blood/moments`
+//! and the pair lists in `blood/pairs`.
 
 use std::{env, error::Error, path::PathBuf, process::Command};
+
+const PACKAGES: [&str; 2] = ["moments", "pairs"];
 
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../..");
     let library_dir = env::var("OUT_DIR")?;
-    for input in [
-        "blood/workspace.blood",
-        "blood/moments",
-        "scripts/setup-blood.sh",
-    ] {
+    for input in ["blood/workspace.blood", "scripts/setup-blood.sh"] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
 
@@ -19,25 +18,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let toolchain = PathBuf::from(String::from_utf8(setup.stdout)?.trim());
 
-    // The generic CPU target runs on any x86-64 Fly host. `youtube_time` links a
-    // Blood library too, so this one needs runtime names of its own.
-    let build = Command::new(toolchain.join("blood"))
-        .current_dir(root.join("blood"))
-        .env("BLOOD_CPU", "generic")
-        .args(["build", "ytsearch.moments.abi", "--emit", "staticlib"])
-        .args(["--rt-prefix", "ytsearch_moments_rt", "-o"])
-        .arg(format!("{library_dir}/libytsearch_moments.a"))
-        .output()?;
-    if !build.status.success() {
-        return Err(format!(
-            "blood build failed (it needs Clang 16 or newer):\n{}{}",
-            String::from_utf8_lossy(&build.stdout),
-            String::from_utf8_lossy(&build.stderr)
-        )
-        .into());
-    }
-
     println!("cargo:rustc-link-search=native={library_dir}");
-    println!("cargo:rustc-link-lib=static=ytsearch_moments");
+    for package in PACKAGES {
+        let source = root.join("blood").join(package);
+        println!("cargo:rerun-if-changed={}", source.display());
+        // The generic CPU target runs on any x86-64 Fly host. Libraries that end
+        // up in one binary each need runtime names of their own.
+        let build = Command::new(toolchain.join("blood"))
+            .current_dir(root.join("blood"))
+            .env("BLOOD_CPU", "generic")
+            .args(["build", &format!("ytsearch.{package}.abi")])
+            .args(["--emit", "staticlib"])
+            .args(["--rt-prefix", &format!("ytsearch_{package}_rt"), "-o"])
+            .arg(format!("{library_dir}/libytsearch_{package}.a"))
+            .output()?;
+        if !build.status.success() {
+            return Err(format!(
+                "blood build of {package} failed (it needs Clang 16 or newer):\n{}{}",
+                String::from_utf8_lossy(&build.stdout),
+                String::from_utf8_lossy(&build.stderr)
+            )
+            .into());
+        }
+        println!("cargo:rustc-link-lib=static=ytsearch_{package}");
+    }
     Ok(())
 }

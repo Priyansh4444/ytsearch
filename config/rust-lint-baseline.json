@@ -6423,32 +6423,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": ".checked_sub(BIGRAM_HEADER_BYTES as u64 + offset)"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": ".checked_sub(BIGRAM_HEADER_BYTES as u64 + offset)"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
             "source": ".checked_sub(BIGRAM_HEADER_BYTES as u64)"
           }
         ],
@@ -6618,32 +6592,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": "assert_eq!(writer.output.position(), BIGRAM_HEADER_BYTES as u64 + 10);"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 1
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": "assert_eq!(writer.output.position(), BIGRAM_HEADER_BYTES as u64 + 10);"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 1
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
             "source": "assert_eq!(writer.output.position(), BIGRAM_HEADER_BYTES as u64);"
           }
         ],
@@ -6664,19 +6612,6 @@
         "rule": "clippy::arithmetic_side_effects"
       },
       "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": "file.seek(SeekFrom::Start((BIGRAM_HEADER_BYTES + 2) as u64))"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 1
     },
     {
       "diagnostic": {
@@ -6787,19 +6722,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": "let count = entry.count as usize;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
             "source": "let count = read_u32(bytes, 12)? as usize;"
           }
         ],
@@ -6833,19 +6755,6 @@
         "rule": "clippy::arithmetic_side_effects"
       },
       "count": 4
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": "let table_start = BIGRAM_HEADER_BYTES as u64 + 10;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 1
     },
     {
       "diagnostic": {
@@ -6918,19 +6827,6 @@
           {
             "file": "crates/youtube_raw_search/src/engine/bigram.rs",
             "source": "offset: read_u64(bytes, start + 8)?,"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/bigram.rs",
-            "source": "posting.document - previous_document"
           }
         ],
         "message": "arithmetic operation that can potentially result in unexpected side-effects",
@@ -7242,19 +7138,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "base + bit"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
             "source": "candidate_windows += candidates;"
           }
         ],
@@ -7411,19 +7294,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "if end - base.min(end) < 64 {"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
             "source": "let (_, rank, _) = ranks.select_nth_unstable_by(required - 1, |left, right| right.cmp(*left));"
           }
         ],
@@ -7437,45 +7307,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "let base = index as u32 * 64;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "let base = index as u32 * 64;"
-          }
-        ],
-        "message": "casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers",
-        "rule": "clippy::cast_possible_truncation"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "let base = index as u32 * 64;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
             "source": "let first = (range.start / window_documents) as usize;"
           }
         ],
@@ -7502,19 +7333,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "let first = (start / 64) as usize;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
             "source": "let last = ((range.end - 1) / window_documents) as usize;"
           }
         ],
@@ -7529,19 +7347,6 @@
           {
             "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
             "source": "let last = ((range.end - 1) / window_documents) as usize;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "let last = (end as usize).div_ceil(64).min(self.words.len());"
           }
         ],
         "message": "using a potentially dangerous silent `as` conversion",
@@ -7555,19 +7360,6 @@
           {
             "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
             "source": "let mask = analysis.window_masks[window];"
-          }
-        ],
-        "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "let mut word = self.words[index];"
           }
         ],
         "message": "indexing may panic",
@@ -8061,72 +7853,7 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "word &= (1_u64 << (end - base)) - 1;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "word &= u64::MAX << (start - base);"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
-            "source": "word &= word - 1;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/broad_fast.rs",
             "source": "words: vec![0; (documents as usize).div_ceil(64)],"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "(safe_document_frequency((term as u32, entry)) > minimum_term_documents)"
-          }
-        ],
-        "message": "casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers",
-        "rule": "clippy::cast_possible_truncation"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "(safe_document_frequency((term as u32, entry)) > minimum_term_documents)"
           }
         ],
         "message": "using a potentially dangerous silent `as` conversion",
@@ -8204,76 +7931,11 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": ".then_some(term as u32)"
-          }
-        ],
-        "message": "casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers",
-        "rule": "clippy::cast_possible_truncation"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": ".then_some(term as u32)"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": ".zip(&record_key[shared_prefix..])"
           }
         ],
         "message": "slicing may panic",
         "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "Ok((index as u32, &lexicon[index]))"
-          }
-        ],
-        "message": "casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers",
-        "rule": "clippy::cast_possible_truncation"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "Ok((index as u32, &lexicon[index]))"
-          }
-        ],
-        "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "Ok((index as u32, &lexicon[index]))"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
       },
       "count": 2
     },
@@ -8490,45 +8152,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "fn fail(&mut self, message: &str) -> Option<Result<bigram::BigramPosting>> {"
-          }
-        ],
-        "message": "this function's return value is unnecessarily wrapped by `Option`",
-        "rule": "clippy::unnecessary_wraps"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "fn safe_document_frequency(term: (u32, &LexiconBuildEntry)) -> u32 { term.1 .text_frequency .saturating_add(term.1.fuzzy_title_frequency) }"
-          }
-        ],
-        "message": "this could be a `const fn`",
-        "rule": "clippy::missing_const_for_fn"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "id: u32::from_le_bytes(encoded[1..5].try_into().expect(\"bigram id bytes\")),"
-          }
-        ],
-        "message": "used `expect()` on a `Result` value",
-        "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "id: u32::from_le_bytes(encoded[1..5].try_into().expect(\"posting id bytes\")),"
           }
         ],
@@ -8587,7 +8210,7 @@
         "message": "indexing may panic",
         "rule": "clippy::indexing_slicing"
       },
-      "count": 4
+      "count": 2
     },
     {
       "diagnostic": {
@@ -8646,37 +8269,11 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let candidate = postings[input];"
-          }
-        ],
-        "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "let child = children.pop().expect(\"one refined child\");"
           }
         ],
         "message": "used `expect()` on an `Option` value",
         "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let left = resolve_bigram_term(lexicon, &key[..separator])?;"
-          }
-        ],
-        "message": "slicing may panic",
-        "rule": "clippy::indexing_slicing"
       },
       "count": 2
     },
@@ -8750,75 +8347,10 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let previous = postings[output - 1];"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let previous = postings[output - 1];"
-          }
-        ],
-        "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "let remaining = &encoded[cursor..];"
           }
         ],
         "message": "slicing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let right = resolve_bigram_term(lexicon, &key[separator + 1..])?;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let right = resolve_bigram_term(lexicon, &key[separator + 1..])?;"
-          }
-        ],
-        "message": "slicing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let shard = usize::from(self.key_scratch[0]);"
-          }
-        ],
-        "message": "indexing may panic",
         "rule": "clippy::indexing_slicing"
       },
       "count": 2
@@ -8880,19 +8412,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "output += 1;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "output.seek(SeekFrom::Start(HEADER_BYTES as u64))?;"
           }
         ],
@@ -8912,7 +8431,7 @@
         "message": "using a potentially dangerous silent `as` conversion",
         "rule": "clippy::as_conversions"
       },
-      "count": 4
+      "count": 2
     },
     {
       "diagnostic": {
@@ -8950,45 +8469,6 @@
         ],
         "message": "arithmetic operation that can potentially result in unexpected side-effects",
         "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "postings[output - 1].earliest_end_offset = previous"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "postings[output - 1].earliest_end_offset = previous"
-          }
-        ],
-        "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "postings[output] = candidate;"
-          }
-        ],
-        "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
       },
       "count": 2
     },
@@ -9065,7 +8545,7 @@
             "source": "pub(super) fn build_index_from_lines<I>( chunk_lines: I, channels: Vec<Value>, index_path: &Path, ) -> Result<BuildReport> where I: Iterator<Item = Result<String>>,"
           }
         ],
-        "message": "this function has too many lines (200/100)",
+        "message": "this function has too many lines (167/100)",
         "rule": "clippy::too_many_lines"
       },
       "count": 2
@@ -9101,50 +8581,11 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "return Some(Ok(self .pending .replace(candidate) .expect(\"pending posting\")));"
-          }
-        ],
-        "message": "used `expect()` on an `Option` value",
-        "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "self.outputs[shard] = Some(ColdWriter::create_posting_shard("
           }
         ],
         "message": "indexing may panic",
         "rule": "clippy::indexing_slicing"
-      },
-      "count": 4
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "self.outputs[shard].as_mut().expect(\"bigram shard exists\"),"
-          }
-        ],
-        "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "self.outputs[shard].as_mut().expect(\"bigram shard exists\"),"
-          }
-        ],
-        "message": "used `expect()` on an `Option` value",
-        "rule": "clippy::expect_used"
       },
       "count": 2
     },
@@ -9309,19 +8750,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "u32::from_le_bytes(encoded[5..9].try_into().expect(\"bigram end offset bytes\"));"
-          }
-        ],
-        "message": "used `expect()` on a `Result` value",
-        "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "use super::*;"
           }
         ],
@@ -9329,58 +8757,6 @@
         "rule": "clippy::wildcard_imports"
       },
       "count": 1
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "video as u32,"
-          }
-        ],
-        "message": "casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers",
-        "rule": "clippy::cast_possible_truncation"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "video as u32,"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "videos.len() as u32,"
-          }
-        ],
-        "message": "casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers",
-        "rule": "clippy::cast_possible_truncation"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "videos.len() as u32,"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
     },
     {
       "diagnostic": {
@@ -9469,84 +8845,6 @@
           }
         ],
         "message": "indexing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "|| key[separator + 1..].contains(&0)"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "|| key[separator + 1..].contains(&0)"
-          }
-        ],
-        "message": "slicing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "|| separator + 1 == key.len()"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "|| std::str::from_utf8(&key[..separator]).is_err()"
-          }
-        ],
-        "message": "slicing may panic",
-        "rule": "clippy::indexing_slicing"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "|| std::str::from_utf8(&key[separator + 1..]).is_err()"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "|| std::str::from_utf8(&key[separator + 1..]).is_err()"
-          }
-        ],
-        "message": "slicing may panic",
         "rule": "clippy::indexing_slicing"
       },
       "count": 2
@@ -14391,19 +13689,6 @@
       "diagnostic": {
         "locations": [
           {
-            "file": "crates/youtube_raw_search/src/main.rs",
-            "source": "match run().await { Ok(()) => ExitCode::SUCCESS, Err(error) => { tracing::error!(%error, \"raw search experiment failed\"); ExitCode::FAILURE } }"
-          }
-        ],
-        "message": "used `expect()` on a `Result` value",
-        "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
             "file": "crates/youtube_raw_search/src/mutable.rs",
             "source": "fn state_from_number(value: i64) -> rusqlite::Result<IndexOperationState> { match value { 0 => Ok(IndexOperationState::Accepted), 1 => Ok(IndexOperationState::Durable), 2 => Ok(IndexOperationState::Published), 3 => Ok(IndexOperationState::Replicated), 4 => Ok(IndexOperationState::Failed), _ => Err(rusqlite::Error::IntegralValueOutOfRange(0, value)), } }"
           }
@@ -14450,7 +13735,7 @@
         "message": "temporary with significant `Drop` can be early dropped",
         "rule": "clippy::significant_drop_tightening"
       },
-      "count": 6
+      "count": 4
     },
     {
       "diagnostic": {
@@ -16862,297 +16147,11 @@
         "locations": [
           {
             "file": "crates/youtube_time/src/lib.rs",
-            "source": ".checked_add(i64::from(hour * 3600 + minute * 60 + second))?"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": ".checked_add(u32::from(*byte - b'0'))?;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": ".checked_add(u32::from(byte - b'0'))?;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "//! Small, dependency-free parsers for the two timestamp formats used by YouTube."
-          }
-        ],
-        "message": "item in documentation is missing backticks",
-        "rule": "clippy::doc_markdown"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
             "source": "/// Parses YouTube's ISO-8601 `PT#H#M#S` video duration into milliseconds."
           }
         ],
         "message": "item in documentation is missing backticks",
         "rule": "clippy::doc_markdown"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "Some(b'Z' | b'z') if cursor + 1 == bytes.len() => 0_i64,"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "Some(sign @ (b'+' | b'-')) if cursor + 6 == bytes.len() => {"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "cursor += 1;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 4
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "era * 146_097 + day_of_era - 719_468"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "fn days_in_month(year: i64, month: u32) -> u32 { match month { 4 | 6 | 9 | 11 => 30, 2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29, 2 => 28, _ => 31, } }"
-          }
-        ],
-        "message": "this could be a `const fn`",
-        "rule": "clippy::missing_const_for_fn"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "if *sign == b'+' { offset } else { -offset }"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "if bytes.get(cursor + 3) != Some(&b':') {"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let era = if year >= 0 { year } else { year - 399 } / 400;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let offset = i64::from(offset_hour * 3600 + offset_minute * 60);"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let offset_hour = decimal(bytes, cursor + 1, 2)?;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let offset_minute = decimal(bytes, cursor + 4, 2)?;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let year = decimal(bytes, 0, 4)? as i64;"
-          }
-        ],
-        "message": "casts from `u32` to `i64` can be expressed infallibly using `From`",
-        "rule": "clippy::cast_lossless"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let year = decimal(bytes, 0, 4)? as i64;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let year = year - i64::from(month <= 2);"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "let year_of_era = year - era * 400;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_time/src/lib.rs",
-            "source": "pub fn parse_duration_ms(value: &str) -> Option<u32> {"
-          }
-        ],
-        "message": "this function could have a `#[must_use]` attribute",
-        "rule": "clippy::must_use_candidate"
       },
       "count": 2
     },
