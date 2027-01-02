@@ -7944,32 +7944,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "Ok((offset, encoded.len() as u32))"
-          }
-        ],
-        "message": "casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers",
-        "rule": "clippy::cast_possible_truncation"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "Ok((offset, encoded.len() as u32))"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "bytes = bytes.saturating_add(line.len() as u64 + 1);"
           }
         ],
@@ -8061,45 +8035,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "encoded[11..13].try_into().expect(\"posting frequency bytes\"),"
-          }
-        ],
-        "message": "used `expect()` on a `Result` value",
-        "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "encoded[5..9].try_into().expect(\"posting offset bytes\"),"
-          }
-        ],
-        "message": "used `expect()` on a `Result` value",
-        "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "encoded[9..11].try_into().expect(\"posting length bytes\"),"
-          }
-        ],
-        "message": "used `expect()` on a `Result` value",
-        "rule": "clippy::expect_used"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "entries.len() as u32,"
           }
         ],
@@ -8144,19 +8079,6 @@
         ],
         "message": "this argument (8 byte) is passed by reference, but would be more efficient if passed by value (limit: 8 byte)",
         "rule": "clippy::trivially_copy_pass_by_ref"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "id: u32::from_le_bytes(encoded[1..5].try_into().expect(\"posting id bytes\")),"
-          }
-        ],
-        "message": "used `expect()` on a `Result` value",
-        "rule": "clippy::expect_used"
       },
       "count": 2
     },
@@ -8321,19 +8243,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "let mut postings_position = HEADER_BYTES as u64;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "let node = tails.get(index as usize).ok_or_else(|| {"
           }
         ],
@@ -8412,19 +8321,6 @@
         "locations": [
           {
             "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "output.seek(SeekFrom::Start(HEADER_BYTES as u64))?;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
             "source": "output.write_all(&[field as u8])?;"
           }
         ],
@@ -8469,32 +8365,6 @@
         ],
         "message": "arithmetic operation that can potentially result in unexpected side-effects",
         "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "postings_position += encoded.len() as u64;"
-          }
-        ],
-        "message": "arithmetic operation that can potentially result in unexpected side-effects",
-        "rule": "clippy::arithmetic_side_effects"
-      },
-      "count": 2
-    },
-    {
-      "diagnostic": {
-        "locations": [
-          {
-            "file": "crates/youtube_raw_search/src/engine/builder.rs",
-            "source": "postings_position += encoded.len() as u64;"
-          }
-        ],
-        "message": "using a potentially dangerous silent `as` conversion",
-        "rule": "clippy::as_conversions"
       },
       "count": 2
     },
@@ -16267,7 +16137,7 @@
             "source": "async fn transcribe_with_budget( &self, video_id: &str, budget: &ActiveBudget, ) -> Result<Vec<TranscriptSegment>, AudioTranscriptionError> {"
           }
         ],
-        "message": "this function has too many lines (120/100)",
+        "message": "this function has too many lines (119/100)",
         "rule": "clippy::too_many_lines"
       },
       "count": 2
