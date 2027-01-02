@@ -8,6 +8,7 @@ mod format_invariants;
 mod moment_spans;
 mod partitioned_scan;
 mod posting_skips;
+mod query_parity;
 mod quoted_conjunction;
 mod repeated_tokens;
 mod schema_ten;

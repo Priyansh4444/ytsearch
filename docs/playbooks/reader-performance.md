@@ -119,6 +119,17 @@ base corpus and the production mutation store (9.89M lines), three runs each:
   share, 15%, is `TextAlternativeCursor::advance_to`, which moves a few postings
   at a time.
 
+Measured 2027-01-02 on the cloud lab VM, parsing queries in `blood/query`
+(schema-9 fixture, 559 lines; 823 reader requests, all bodies equal):
+
+- Query and filter parsing run once or twice per search. The Blood parser took
+  about 14.0 µs for a batch of six queries and four filters, against 6.8 µs for
+  the Rust parser it replaced. Whole-search latency on that fixture stayed
+  within noise. The extra work is Unicode-table walks plus packing tokens
+  across the FFI boundary, not the ~20 ns call itself.
+- The stripped reader grew by 194 KB, mostly the Unicode 16 tables that keep
+  Blood 0.0.30 aligned with Rust `char` methods.
+
 Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
 index:
 

@@ -1,0 +1,296 @@
+/// Query and filter parsers. Every function is total: any UTF-8 input gives a
+/// parsed value or an error code, never a trap.
+namespace ytsearch.query
+
+pub const ERR_UNTERMINATED: u8 = 1
+pub const ERR_EMPTY_PHRASE: u8 = 2
+pub const ERR_PHRASE_TOO_LONG: u8 = 3
+pub const ERR_NEGATIVE_MARKER: u8 = 4
+pub const ERR_FILTER_ASSIGN: u8 = 5
+pub const ERR_FILTER_FIELD: u8 = 6
+pub const ERR_FILTER_COMPOUND: u8 = 7
+pub const ERR_FILTER_BACKTICKS: u8 = 8
+pub const ERR_FILTER_EMPTY: u8 = 9
+pub const ERR_FILTER_TOO_LONG: u8 = 10
+
+pub struct Parsed {
+    pub terms: Vec<str>
+    pub sequence: Vec<str>
+    pub phrases: Vec<Vec<str>>
+    pub excluded_terms: Vec<str>
+    pub excluded_phrases: Vec<Vec<str>>
+}
+
+pub struct QueryResult {
+    pub error: u8
+    pub parsed: Parsed
+}
+
+pub struct FilterResult {
+    pub error: u8
+    pub field: str
+    pub value_start: u64
+    pub value_len: u64
+}
+
+struct Parser {
+    seen: Set<str>
+    excluded_seen: Set<str>
+    terms: Vec<str>
+    sequence: Vec<str>
+    phrases: Vec<Vec<str>>
+    excluded_terms: Vec<str>
+    excluded_phrases: Vec<Vec<str>>
+}
+
+priv fn empty_parsed() -> Parsed {
+    Parsed {
+        terms: []
+        sequence: []
+        phrases: []
+        excluded_terms: []
+        excluded_phrases: []
+    }
+}
+
+priv fn new_parser() -> Parser {
+    Parser {
+        seen: Set.new()
+        excluded_seen: Set.new()
+        terms: []
+        sequence: []
+        phrases: []
+        excluded_terms: []
+        excluded_phrases: []
+    }
+}
+
+priv fn finish(move parser: Parser) -> Parsed {
+    Parsed {
+        terms: parser.terms
+        sequence: parser.sequence
+        phrases: parser.phrases
+        excluded_terms: parser.excluded_terms
+        excluded_phrases: parser.excluded_phrases
+    }
+}
+
+priv fn same_tokens(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] != right[i] { return false }
+    }
+    true
+}
+
+priv fn has_phrase(phrases: Vec<Vec<str>>, tokens: Vec<str>) -> bool {
+    for phrase in phrases {
+        if same_tokens(phrase, tokens) { return true }
+    }
+    false
+}
+
+priv fn ordered_tokens(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let token: str = ""
+    for c in value.chars() {
+        if is_alnum(c) { push_lower(mut token, c) }
+        else if !token.is_empty() {
+            out.push(token)
+            token = ""
+        }
+    }
+    if !token.is_empty() { out.push(token) }
+    move out
+}
+
+priv fn signed_tokens(value: str, allow_leading_exclusion: bool) -> (u8, Vec<str>, Vec<bool>) {
+    let tokens: Vec<str> = []
+    let excluded_flags: Vec<bool> = []
+    let token: str = ""
+    let excluded = false
+    let can_exclude = allow_leading_exclusion
+    for c in value.chars() {
+        if is_alnum(c) {
+            push_lower(mut token, c)
+            can_exclude = false
+        } else if c.to_u64() == 45 && token.is_empty() && can_exclude {
+            excluded = true
+            can_exclude = false
+        } else {
+            if excluded && token.is_empty() { return (ERR_NEGATIVE_MARKER, [], []) }
+            if !token.is_empty() {
+                tokens.push(token)
+                excluded_flags.push(excluded)
+                token = ""
+                excluded = false
+            }
+            can_exclude = is_space(c)
+        }
+    }
+    if excluded && token.is_empty() { return (ERR_NEGATIVE_MARKER, [], []) }
+    if !token.is_empty() {
+        tokens.push(token)
+        excluded_flags.push(excluded)
+    }
+    (0, move tokens, move excluded_flags)
+}
+
+priv fn take_negative_phrase_marker(mut segment: str, allow_leading_exclusion: bool) -> bool {
+    if segment.is_empty() { return false }
+    let marker_index = segment.len() - 1
+    if segment.byte(marker_index) != 45 { return false }
+    let valid = if marker_index == 0 { allow_leading_exclusion }
+    else {
+        let prev = std.text.char_start_before(segment, marker_index)
+        is_space(std.text.decode_char(segment, prev).c)
+    }
+    if valid { segment = segment[0..marker_index].clone() }
+    valid
+}
+
+priv fn record_quoted(segment: str, excluded: bool, max_phrase_tokens: u64, mut parser: Parser) -> u8 {
+    let tokens = ordered_tokens(segment)
+    if tokens.is_empty() { return ERR_EMPTY_PHRASE }
+    if tokens.len() > max_phrase_tokens { return ERR_PHRASE_TOO_LONG }
+    if excluded {
+        if tokens.len() == 1 {
+            let token = tokens[0].clone()
+            if parser.excluded_seen.insert(token.clone()) { parser.excluded_terms.push(token) }
+        } else if !has_phrase(parser.excluded_phrases, tokens) {
+            parser.excluded_phrases.push(tokens)
+        }
+    } else {
+        for token in tokens {
+            if parser.seen.insert(token.clone()) { parser.terms.push(token.clone()) }
+        }
+        parser.phrases.push(tokens)
+    }
+    0
+}
+
+priv fn record_unquoted(segment: str, allow_leading_exclusion: bool, mut parser: Parser) -> u8 {
+    let (error, tokens, flags) = signed_tokens(segment, allow_leading_exclusion)
+    if error != 0 { return error }
+    for i in 0..tokens.len() {
+        let token = tokens[i].clone()
+        if flags[i] {
+            if parser.excluded_seen.insert(token.clone()) { parser.excluded_terms.push(token) }
+        } else {
+            if parser.seen.insert(token.clone()) { parser.terms.push(token.clone()) }
+            parser.sequence.push(token)
+        }
+    }
+    0
+}
+
+/// Parses `text` the way `parse_query` did in Rust.
+pub fn parse_query(text: str, max_phrase_tokens: u64) -> QueryResult {
+    let parser = new_parser()
+    let segment: str = ""
+    let quoted = false
+    let quote_excluded = false
+    let allow_leading_exclusion = true
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        at = at + decoded.len
+        let character = decoded.c
+        if character.to_u64() == 92 && at < text.len() {
+            let next = std.text.decode_char(text, at)
+            let next_scalar = next.c.to_u64()
+            if next_scalar == 34 || next_scalar == 92 {
+                std.text.push_char(mut segment, next.c)
+                at = at + next.len
+                continue
+            }
+        }
+        if character.to_u64() == 34 {
+            if quoted {
+                let error = record_quoted(segment, quote_excluded, max_phrase_tokens, mut parser)
+                if error != 0 { return QueryResult { error: error, parsed: empty_parsed() } }
+                segment = ""
+                quoted = false
+                allow_leading_exclusion = false
+            } else {
+                quote_excluded = take_negative_phrase_marker(mut segment, allow_leading_exclusion)
+                let error = record_unquoted(segment, allow_leading_exclusion, mut parser)
+                if error != 0 { return QueryResult { error: error, parsed: empty_parsed() } }
+                segment = ""
+                quoted = true
+            }
+        } else {
+            std.text.push_char(mut segment, character)
+        }
+    }
+    if quoted { return QueryResult { error: ERR_UNTERMINATED, parsed: empty_parsed() } }
+    let error = record_unquoted(segment, allow_leading_exclusion, mut parser)
+    if error != 0 { return QueryResult { error: error, parsed: empty_parsed() } }
+    QueryResult { error: 0, parsed: finish(move parser) }
+}
+
+priv fn find_assign(text: str) -> Option<u64> {
+    if text.len() < 2 { return .None }
+    for i in 0..text.len() - 1 {
+        if text.byte(i) == 58 && text.byte(i + 1) == 61 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn contains_bytes(text: str, needle: str) -> bool { text.contains(needle) }
+
+priv fn has_compound_char(text: str) -> bool {
+    for c in text.chars() {
+        let scalar = c.to_u64()
+        if scalar == 91 || scalar == 93 || scalar == 40 || scalar == 41 || scalar == 123 || scalar == 125 || scalar == 44 || scalar == 60 || scalar == 62 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice(text: str, start: u64, end: u64) -> str { text[start..end].clone() }
+
+/// Parses `filter_by`. `value_start` and `value_len` are byte offsets into `text`.
+pub fn parse_filter(text: str, max_value_bytes: u64) -> FilterResult {
+    let fail = FilterResult { error: ERR_FILTER_ASSIGN, field: "", value_start: 0, value_len: 0 }
+    let Some(assign) = find_assign(text) else { return fail }
+    let field_raw = slice(text, 0, assign)
+    let value_raw = slice(text, assign + 2, text.len())
+    let (field_start, field_end) = trim_range(field_raw)
+    let field = slice(field_raw, field_start, field_end)
+    if field != "video_id" && field != "youtuber_handle" {
+        return FilterResult { error: ERR_FILTER_FIELD, field: field, value_start: 0, value_len: 0 }
+    }
+    let (value_trim_start, value_trim_end) = trim_range(value_raw)
+    let value_start = assign + 2 + value_trim_start
+    let value_end = assign + 2 + value_trim_end
+    let value = slice(text, value_start, value_end)
+    if contains_bytes(value, ":=") || contains_bytes(value, "&&") || contains_bytes(value, "||") || has_compound_char(value) {
+        return FilterResult { error: ERR_FILTER_COMPOUND, field: "", value_start: 0, value_len: 0 }
+    }
+    let starts_tick = value.starts_with("`")
+    let ends_tick = value.ends_with("`")
+    if starts_tick && ends_tick {
+        // Rust: strip_prefix('`') then strip_suffix('`') on what remains.
+        value_start = value_start + 1
+        let without_prefix = slice(text, value_start, value_end)
+        if !without_prefix.ends_with("`") {
+            return FilterResult { error: ERR_FILTER_BACKTICKS, field: "", value_start: 0, value_len: 0 }
+        }
+        value_end = value_end - 1
+    } else if starts_tick || ends_tick {
+        return FilterResult { error: ERR_FILTER_BACKTICKS, field: "", value_start: 0, value_len: 0 }
+    }
+    let stripped = slice(text, value_start, value_end)
+    if stripped.contains("`") {
+        return FilterResult { error: ERR_FILTER_BACKTICKS, field: "", value_start: 0, value_len: 0 }
+    }
+    if stripped.is_empty() {
+        return FilterResult { error: ERR_FILTER_EMPTY, field: "", value_start: 0, value_len: 0 }
+    }
+    if stripped.len() > max_value_bytes {
+        return FilterResult { error: ERR_FILTER_TOO_LONG, field: "", value_start: 0, value_len: 0 }
+    }
+    FilterResult { error: 0, field: field, value_start: value_start, value_len: stripped.len() }
+}

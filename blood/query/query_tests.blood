@@ -1,0 +1,79 @@
+/// Expected tokens and errors are the Rust parser's contract, written by hand.
+namespace ytsearch.query
+
+priv fn parsed(text: str) -> Parsed {
+    let result = parse_query(text, 32)
+    assert result.error == 0
+    result.parsed
+}
+
+test "plain words keep order and drop duplicates from terms" {
+    let query = parsed("the end of the world")
+    assert query.terms == ["the", "end", "of", "world"]
+    assert query.sequence == ["the", "end", "of", "the", "world"]
+    assert query.phrases.len() == 0
+}
+
+test "quoted phrases keep duplicate tokens" {
+    let query = parsed(r#"outside "black black hole" tail"#)
+    assert query.terms == ["outside", "black", "hole", "tail"]
+    assert query.phrases.len() == 1
+    assert query.phrases[0] == ["black", "black", "hole"]
+}
+
+test "escaped quotes stay unquoted" {
+    let query = parsed(r#"say \"hello\""#)
+    assert query.terms == ["say", "hello"]
+    assert query.phrases.len() == 0
+}
+
+test "negative terms and phrases" {
+    let excluded = parsed("alpha -beta x-ray -beta")
+    assert excluded.terms == ["alpha", "x", "ray"]
+    assert excluded.excluded_terms == ["beta"]
+    let phrases = parsed(r#"outside -"black black hole" -"tail""#)
+    assert phrases.terms == ["outside"]
+    assert phrases.excluded_terms == ["tail"]
+    assert phrases.excluded_phrases[0] == ["black", "black", "hole"]
+}
+
+test "a hyphen after a quote is not an exclusion" {
+    let query = parsed(r#""alpha"-beta"#)
+    assert query.terms == ["alpha", "beta"]
+    assert query.excluded_terms.len() == 0
+}
+
+test "invalid queries" {
+    assert parse_query(r#""unterminated"#, 32).error == ERR_UNTERMINATED
+    assert parse_query(r#"empty "" phrase"#, 32).error == ERR_EMPTY_PHRASE
+    assert parse_query("alpha - beta", 32).error == ERR_NEGATIVE_MARKER
+    assert parse_query("alpha -", 32).error == ERR_NEGATIVE_MARKER
+    assert parse_query("--alpha", 32).error == ERR_NEGATIVE_MARKER
+    assert parse_query(r#"alpha - "beta""#, 32).error == ERR_NEGATIVE_MARKER
+}
+
+test "unicode letters lowercase per character" {
+    let query = parsed("CAFÉ ΣΟΦΟΣ İstanbul")
+    assert query.terms[0] == "café"
+    assert query.terms[1] == "σοφοσ"
+    assert query.terms[2] == "i\u{307}stanbul"
+}
+
+test "filters trim, unquote and reject compounds" {
+    let ok = parse_filter("youtuber_handle:=@TWO", 256)
+    assert ok.error == 0
+    assert ok.field == "youtuber_handle"
+    let quoted = parse_filter("video_id:=`a`", 256)
+    assert quoted.error == 0
+    assert quoted.value_len == 1
+    assert parse_filter("video_id:abc", 256).error == ERR_FILTER_ASSIGN
+    assert parse_filter("published_at:=2026", 256).error == ERR_FILTER_FIELD
+    assert parse_filter("video_id:=abc && youtuber_handle:=@one", 256).error == ERR_FILTER_COMPOUND
+    assert parse_filter("video_id:=`abc", 256).error == ERR_FILTER_BACKTICKS
+    assert parse_filter("video_id:=`", 256).error == ERR_FILTER_BACKTICKS
+    assert parse_filter("video_id:=```", 256).error == ERR_FILTER_BACKTICKS
+    let trimmed = parse_filter("\u{00A0}video_id:=\u{3000}abc\u{00A0}", 256)
+    assert trimmed.error == 0
+    assert trimmed.field == "video_id"
+    assert trimmed.value_len == 3
+}
