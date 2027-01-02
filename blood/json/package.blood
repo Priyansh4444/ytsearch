@@ -1,0 +1,6 @@
+/// Compact JSON for reader search responses.
+Package {
+    name: "ytsearch.json"
+    src: "."
+    ffi: Ffi { symbols: ["ytsearch_json_*"] }
+}

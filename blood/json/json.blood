@@ -1,0 +1,244 @@
+/// Writes compact JSON from a tagged tape. Integers are formatted here;
+/// floating-point numbers arrive as the decimal text `serde_json` already
+/// uses, so this writer does not reimplement ryu.
+///
+/// The encoding is total: any tape gives JSON, a needed length, or `Bad`.
+namespace ytsearch.json
+
+@derive(Copy)
+pub enum Outcome { Ok { n: u64 }, Need { n: u64 }, Bad }
+
+priv const TAG_NULL: u8 = 0
+priv const TAG_FALSE: u8 = 1
+priv const TAG_TRUE: u8 = 2
+priv const TAG_I64: u8 = 3
+priv const TAG_U64: u8 = 4
+priv const TAG_F64: u8 = 5
+priv const TAG_STRING: u8 = 6
+priv const TAG_ARRAY: u8 = 7
+priv const TAG_OBJECT: u8 = 8
+
+@derive(Copy)
+priv struct Frame { object: bool, remaining: u32, written: u32, expect_key: bool }
+
+priv fn remaining(tape: [u8], at: u64, need: u64) -> bool {
+    at <= tape.len() && tape.len() - at >= need
+}
+
+priv fn read_u8(tape: [u8], at: u64) -> Option<u8> {
+    if at < tape.len() { .Some(tape[at]) } else { .None }
+}
+
+priv fn read_u32(tape: [u8], at: u64) -> Option<u32> {
+    if !remaining(tape, at, 4) { return .None }
+    let n = tape[at].to_u32()
+        | (tape[at + 1].to_u32() << 8)
+        | (tape[at + 2].to_u32() << 16)
+        | (tape[at + 3].to_u32() << 24)
+    .Some(n)
+}
+
+priv fn read_u64(tape: [u8], at: u64) -> Option<u64> {
+    if !remaining(tape, at, 8) { return .None }
+    let n = tape[at].to_u64()
+        | (tape[at + 1].to_u64() << 8)
+        | (tape[at + 2].to_u64() << 16)
+        | (tape[at + 3].to_u64() << 24)
+        | (tape[at + 4].to_u64() << 32)
+        | (tape[at + 5].to_u64() << 40)
+        | (tape[at + 6].to_u64() << 48)
+        | (tape[at + 7].to_u64() << 56)
+    .Some(n)
+}
+
+priv fn put(mut out: [u8], at: u64, b: u8) -> u64 {
+    if at < out.len() { out[at] = b }
+    at + 1
+}
+
+priv fn put_bytes(mut out: [u8], at: u64, bytes: [u8]) -> u64 {
+    let next = at
+    for b in bytes { next = put(mut out, next, b) }
+    next
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// serde_json's default string escape: quote, backslash, and controls.
+priv fn put_escaped(mut out: [u8], at: u64, bytes: [u8]) -> u64 {
+    let next = put(mut out, at, '"')
+    for b in bytes {
+        if b == '"' { next = put_bytes(mut out, next, "\\\"") }
+        else if b == '\\' { next = put_bytes(mut out, next, "\\\\") }
+        else if b == 8 { next = put_bytes(mut out, next, "\\b") }
+        else if b == 9 { next = put_bytes(mut out, next, "\\t") }
+        else if b == 10 { next = put_bytes(mut out, next, "\\n") }
+        else if b == 12 { next = put_bytes(mut out, next, "\\f") }
+        else if b == 13 { next = put_bytes(mut out, next, "\\r") }
+        else if b < 32 {
+            next = put(mut out, next, '\\')
+            next = put(mut out, next, 'u')
+            next = put(mut out, next, '0')
+            next = put(mut out, next, '0')
+            next = put(mut out, next, hex_digit(b >> 4))
+            next = put(mut out, next, hex_digit(b & 15))
+        } else {
+            next = put(mut out, next, b)
+        }
+    }
+    put(mut out, next, '"')
+}
+
+@overflow(wrap)
+priv fn put_u64(mut out: [u8], at: u64, value: u64) -> u64 {
+    if value == 0 { return put(mut out, at, '0') }
+    let digits: [u8; 20] = [0; 20]
+    let n = value
+    let len: u64 = 0
+    while n > 0 {
+        digits[len] = '0' + (n % 10).to_u8()
+        n = n / 10
+        len = len + 1
+    }
+    let next = at
+    while len > 0 {
+        len = len - 1
+        next = put(mut out, next, digits[len])
+    }
+    next
+}
+
+@overflow(wrap)
+priv fn put_i64(mut out: [u8], at: u64, value: i64) -> u64 {
+    if value >= 0 { return put_u64(mut out, at, value.to_u64()) }
+    let next = put(mut out, at, '-')
+    // Two's complement magnitude, including i64::MIN.
+    put_u64(mut out, next, 0u64 - value.to_u64())
+}
+
+/// JSON number text: optional minus, digits, optional fraction and exponent.
+priv fn valid_number(text: [u8]) -> bool {
+    if text.len() == 0 { return false }
+    let i: u64 = 0
+    if text[0] == '-' {
+        i = 1
+        if i == text.len() { return false }
+    }
+    if text[i] == '0' {
+        i = i + 1
+    } else if text[i] >= '1' && text[i] <= '9' {
+        i = i + 1
+        while i < text.len() && text[i] >= '0' && text[i] <= '9' { i = i + 1 }
+    } else {
+        return false
+    }
+    if i < text.len() && text[i] == '.' {
+        i = i + 1
+        if i == text.len() || text[i] < '0' || text[i] > '9' { return false }
+        while i < text.len() && text[i] >= '0' && text[i] <= '9' { i = i + 1 }
+    }
+    if i < text.len() && (text[i] == 'e' || text[i] == 'E') {
+        i = i + 1
+        if i < text.len() && (text[i] == '+' || text[i] == '-') { i = i + 1 }
+        if i == text.len() || text[i] < '0' || text[i] > '9' { return false }
+        while i < text.len() && text[i] >= '0' && text[i] <= '9' { i = i + 1 }
+    }
+    i == text.len()
+}
+
+priv fn utf8(bytes: [u8]) -> bool {
+    try { std.bytes.validate_utf8(bytes)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// Writes one value. Nested non-empty containers push a frame and leave the
+/// parent unfinished until that frame closes.
+priv fn write_value(tape: [u8], start: u64, mut out: [u8], start_written: u64, mut stack: Vec<Frame>) -> Option<(u64, u64)> {
+    let at = start
+    let written = start_written
+    let tag = read_u8(tape, at) ?? return .None
+    at = at + 1
+    if tag == TAG_NULL { return .Some((at, put_bytes(mut out, written, "null"))) }
+    if tag == TAG_FALSE { return .Some((at, put_bytes(mut out, written, "false"))) }
+    if tag == TAG_TRUE { return .Some((at, put_bytes(mut out, written, "true"))) }
+    if tag == TAG_I64 {
+        let bits = read_u64(tape, at) ?? return .None
+        return .Some((at + 8, put_i64(mut out, written, bits.to_i64())))
+    }
+    if tag == TAG_U64 {
+        let bits = read_u64(tape, at) ?? return .None
+        return .Some((at + 8, put_u64(mut out, written, bits)))
+    }
+    if tag == TAG_F64 || tag == TAG_STRING {
+        let len = (read_u32(tape, at) ?? return .None).to_u64()
+        at = at + 4
+        if !remaining(tape, at, len) { return .None }
+        let bytes = tape[at..at + len]
+        at = at + len
+        if tag == TAG_F64 {
+            if !valid_number(bytes) { return .None }
+            return .Some((at, put_bytes(mut out, written, bytes)))
+        }
+        if !utf8(bytes) { return .None }
+        return .Some((at, put_escaped(mut out, written, bytes)))
+    }
+    if tag == TAG_ARRAY || tag == TAG_OBJECT {
+        let count = read_u32(tape, at) ?? return .None
+        at = at + 4
+        let object = tag == TAG_OBJECT
+        written = put(mut out, written, if object { '{' } else { '[' })
+        if count == 0 {
+            written = put(mut out, written, if object { '}' } else { ']' })
+            return .Some((at, written))
+        }
+        stack.push(Frame { object: object, remaining: count, written: 0, expect_key: object })
+        return .Some((at, written))
+    }
+    .None
+}
+
+/// Serializes one tape. Extra bytes after the value are rejected.
+pub fn serialize(tape: [u8], mut out: [u8]) -> Outcome {
+    let stack: Vec<Frame> = []
+    let first = write_value(tape, 0, mut out, 0, mut stack) ?? return .Bad
+    let at = first.0
+    let written = first.1
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        if stack[last].written == stack[last].remaining {
+            written = put(mut out, written, if stack[last].object { '}' } else { ']' })
+            try { stack.pop()? } catch { std.NotFound { .. } => return .Bad }
+            if stack.len() > 0 {
+                let parent = stack.len() - 1
+                stack[parent].written = stack[parent].written + 1
+                stack[parent].expect_key = stack[parent].object
+            }
+            continue
+        }
+        // Commas separate array items and object keys. The value after a colon
+        // is not preceded by a comma.
+        if stack[last].written > 0 && (!stack[last].object || stack[last].expect_key) {
+            written = put(mut out, written, ',')
+        }
+        if stack[last].expect_key {
+            let tag = read_u8(tape, at) ?? return .Bad
+            if tag != TAG_STRING { return .Bad }
+            let key = write_value(tape, at, mut out, written, mut stack) ?? return .Bad
+            at = key.0
+            written = put(mut out, key.1, ':')
+            stack[last].expect_key = false
+            continue
+        }
+        let depth = stack.len()
+        let next = write_value(tape, at, mut out, written, mut stack) ?? return .Bad
+        at = next.0
+        written = next.1
+        if stack.len() == depth {
+            stack[last].written = stack[last].written + 1
+            stack[last].expect_key = stack[last].object
+        }
+    }
+    if at != tape.len() { return .Bad }
+    if written > out.len() { .Need { n: written } } else { .Ok { n: written } }
+}

@@ -22,7 +22,9 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod activity;
+mod json;
 use activity::Activity;
+use json::serialize_response;
 
 const TRANSCRIPT_COLLECTION: &str = "youtube_transcript_chunks";
 const CHANNEL_COLLECTION: &str = "youtube_youtubers";
@@ -289,9 +291,10 @@ async fn search(
     record_elapsed(&state, started);
     match result {
         Ok(value) => {
-            let body = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
-                ServerError::Backend(BackendError::Internal(error.to_string()))
-            })?);
+            let body = Bytes::from(
+                serialize_response(&value)
+                    .map_err(|error| ServerError::Backend(BackendError::Internal(error)))?,
+            );
             if let Some(key) = cache_key
                 && let Ok(mut cache) = state.cache.lock()
             {
@@ -524,6 +527,29 @@ mod tests {
             params.cache_ttl = Some(ttl);
             assert!(validate_cache_params(&params).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn search_body_matches_serde_json_compact_bytes() {
+        let state = test_state(Arc::new(TestBackend::new(Duration::from_millis(0))));
+        let response = search(
+            State(state),
+            Path(TRANSCRIPT_COLLECTION.to_string()),
+            Query(SearchParams {
+                q: "fixture".to_string(),
+                ..SearchParams::default()
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            serde_json::to_vec(&json!({ "found": 1 })).unwrap()
+        );
     }
 
     #[tokio::test]

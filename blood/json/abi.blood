@@ -1,0 +1,14 @@
+/// The C interface `youtube_search_service` links.
+///
+/// `written` is the byte count on success, the needed capacity when `out` is
+/// too small, and 0 when the tape is not a value.
+namespace ytsearch.json.abi
+
+@export("ytsearch_json_serialize")
+pub fn serialize(tape: [u8], mut out: [u8], mut written: u64) -> bool {
+    match ytsearch.json.serialize(tape, mut out) {
+        .Ok(n) => { written = n; true }
+        .Need(n) => { written = n; false }
+        .Bad => { written = 0; false }
+    }
+}
