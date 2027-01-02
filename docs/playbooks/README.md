@@ -9,6 +9,7 @@ last person, and the facts that are expensive to look up.
 | --- | --- |
 | [search-quality.md](search-quality.md) | Preserving ranking, creator filtering, timestamp grouping and low-signal query behavior |
 | [reader-performance.md](reader-performance.md) | Profiling or speeding up the Raw reader, or proving a reader change returns identical results |
+| [builder-performance.md](builder-performance.md) | Profiling or speeding up Raw index builds, or proving a builder change writes identical generations |
 | [semantic-pilot.md](semantic-pilot.md) | Running the opt-in local Qdrant / EmbeddingGemma snapshot pilot |
 | [api-changes.md](api-changes.md) | Refactoring `youtube_api`, or proving an API change returns identical responses |
 | [rust-lints.md](rust-lints.md) | Enforcing Rust lints and reducing existing lint debt |

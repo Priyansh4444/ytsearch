@@ -32,7 +32,7 @@ struct TermBuild {
     title: Vec<BuildPosting>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct BuildPosting {
     id: u32,
     position_offset: u32,
@@ -117,7 +117,7 @@ impl ShardSpoolWriter {
         }
         write_spool_posting(
             self.outputs[shard].as_mut().expect("posting shard exists"),
-            term,
+            term.as_bytes(),
             posting,
             field,
         )
@@ -488,34 +488,22 @@ fn write_postings(
     position_spool: &MappedFile,
 ) -> Result<Vec<LexiconBuildEntry>> {
     let shard_paths = refine_posting_shards(posting_spool_directory)?;
-    let mut term_count = 0_usize;
-    for path in &shard_paths {
-        term_count = term_count
-            .checked_add(read_posting_shard(path)?.len())
-            .ok_or_else(|| Error::Corrupt("term count overflows usize".to_string()))?;
-    }
-    let term_count_u32 = u32::try_from(term_count)
-        .map_err(|_| Error::Corrupt("term count exceeds u32".to_string()))?;
-    let create =
-        |name: &str, magic| create_with_header(&index_path.join(name), magic, term_count_u32);
-    let mut postings = create(POSTINGS_FILE, POSTINGS_MAGIC)?;
-    let mut positions = create(POSITIONS_FILE, POSITIONS_MAGIC)?;
-    let mut full_positions = create(FULL_POSITIONS_FILE, FULL_POSITIONS_MAGIC)?;
-    let position_offsets_count = term_count
-        .checked_mul(2)
-        .and_then(|count| count.checked_add(1))
-        .ok_or_else(|| Error::Corrupt("position offset count overflows".to_string()))?;
-    let position_table_bytes = position_offsets_count
-        .checked_mul(4)
-        .ok_or_else(|| Error::Corrupt("position offset table overflows".to_string()))?;
-    positions.write_all(&vec![0_u8; position_table_bytes])?;
-    full_positions.write_all(&vec![0_u8; position_table_bytes])?;
-    let mut postings_position = HEADER_BYTES as u64;
+    // Decode each shard once. Postings take a placeholder header whose count is
+    // rewritten afterwards. Position payloads stay in the spool directory until
+    // the offset tables are known, so a failed build cannot leave them in the
+    // generation.
+    let positions_payload_path = posting_spool_directory.join(".positions.payload");
+    let full_positions_payload_path = posting_spool_directory.join(".positions.full.payload");
+    let mut postings = create_with_header(&index_path.join(POSTINGS_FILE), POSTINGS_MAGIC, 0)?;
+    let mut positions = ColdWriter::create(&positions_payload_path)?;
+    let mut full_positions = ColdWriter::create(&full_positions_payload_path)?;
+    let mut postings_position = u64::try_from(HEADER_BYTES)
+        .map_err(|_| Error::Corrupt("index header length exceeds u64".to_string()))?;
     let mut positions_position = 0_u32;
     let mut full_positions_position = 0_u32;
-    let mut position_offsets = Vec::with_capacity(position_offsets_count);
-    let mut full_position_offsets = Vec::with_capacity(position_offsets_count);
-    let mut lexicon = Vec::with_capacity(term_count);
+    let mut position_offsets = Vec::new();
+    let mut full_position_offsets = Vec::new();
+    let mut lexicon = Vec::new();
     // Appends one field's postings and positions; returns the postings offset
     // and encoded length.
     let mut append = |list: &[BuildPosting]| -> Result<(u64, u32)> {
@@ -525,7 +513,11 @@ fn write_postings(
         );
         let offset = postings_position;
         postings.write_all(&encoded)?;
-        postings_position += encoded.len() as u64;
+        let encoded_len = u64::try_from(encoded.len())
+            .map_err(|_| Error::Corrupt("encoded postings exceed u64 length".to_string()))?;
+        postings_position = postings_position
+            .checked_add(encoded_len)
+            .ok_or_else(|| Error::Corrupt("postings file exceeds u64 length".to_string()))?;
         position_offsets.push(positions_position);
         full_position_offsets.push(full_positions_position);
         let (first_bytes, remaining_bytes) =
@@ -536,7 +528,9 @@ fn write_postings(
         full_positions_position = full_positions_position
             .checked_add(remaining_bytes)
             .ok_or_else(|| Error::Corrupt("full positions file exceeds u32 length".to_string()))?;
-        Ok((offset, encoded.len() as u32))
+        let encoded_len_u32 = u32::try_from(encoded.len())
+            .map_err(|_| Error::Corrupt("encoded postings exceed u32 length".to_string()))?;
+        Ok((offset, encoded_len_u32))
     };
 
     for path in shard_paths {
@@ -566,18 +560,17 @@ fn write_postings(
     }
     position_offsets.push(positions_position);
     full_position_offsets.push(full_positions_position);
-    postings.finish()?;
-    // Fill in the offset tables reserved after each header.
-    for (mut output, offsets) in [
-        (positions, position_offsets),
-        (full_positions, full_position_offsets),
-    ] {
-        output.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
-        for offset in offsets {
-            output.write_all(&offset.to_le_bytes())?;
-        }
-        output.finish()?;
-    }
+    positions.finish()?;
+    full_positions.finish()?;
+    finish_posting_files(
+        index_path,
+        postings,
+        lexicon.len(),
+        &position_offsets,
+        &full_position_offsets,
+        &positions_payload_path,
+        &full_positions_payload_path,
+    )?;
     write_fuzzy_index(
         index_path,
         lexicon.iter().enumerate().map(|(index, entry)| {
@@ -591,6 +584,63 @@ fn write_postings(
     )?;
     write_lexicon(index_path, &lexicon)?;
     Ok(lexicon)
+}
+
+fn finish_posting_files(
+    index_path: &Path,
+    mut postings: ColdWriter,
+    term_count: usize,
+    position_offsets: &[u32],
+    full_position_offsets: &[u32],
+    positions_payload_path: &Path,
+    full_positions_payload_path: &Path,
+) -> Result<()> {
+    let term_count_u32 = u32::try_from(term_count)
+        .map_err(|_| Error::Corrupt("term count exceeds u32".to_string()))?;
+    postings.seek(SeekFrom::Start(0))?;
+    let mut header = Vec::with_capacity(HEADER_BYTES);
+    write_header(&mut header, POSTINGS_MAGIC, term_count_u32);
+    postings.write_all(&header)?;
+    postings.finish()?;
+    write_positions_file(
+        &index_path.join(POSITIONS_FILE),
+        *POSITIONS_MAGIC,
+        term_count_u32,
+        position_offsets,
+        positions_payload_path,
+    )?;
+    write_positions_file(
+        &index_path.join(FULL_POSITIONS_FILE),
+        *FULL_POSITIONS_MAGIC,
+        term_count_u32,
+        full_position_offsets,
+        full_positions_payload_path,
+    )?;
+    fs::remove_file(positions_payload_path)?;
+    fs::remove_file(full_positions_payload_path)?;
+    Ok(())
+}
+
+fn write_positions_file(
+    path: &Path,
+    magic: [u8; 8],
+    count: u32,
+    offsets: &[u32],
+    payload: &Path,
+) -> Result<()> {
+    let mut output = create_with_header(path, &magic, count)?;
+    for offset in offsets {
+        output.write_all(&offset.to_le_bytes())?;
+    }
+    copy_payload(payload, &mut output)?;
+    output.finish()?;
+    Ok(())
+}
+
+fn copy_payload(path: &Path, output: &mut ColdWriter) -> Result<()> {
+    let mut input = ColdReader::open(path)?;
+    std::io::copy(&mut input, output)?;
+    Ok(())
 }
 
 /// Creates `path` and writes the standard index header to it.
@@ -651,7 +701,8 @@ fn refine_spool_shard<R: ShardRecord>(
         let mut first_key = None::<Vec<u8>>;
         let mut common_prefix_length = usize::MAX;
         let mut all_same_key = true;
-        while let Some(record) = R::read(&mut input)? {
+        let mut record = R::default();
+        while R::read_into(&mut input, &mut record)? {
             let record_key = record.key();
             if let Some(first_key) = first_key.as_deref() {
                 let shared_prefix = depth.min(first_key.len()).min(record_key.len());
@@ -713,25 +764,26 @@ fn refine_spool_shard<R: ShardRecord>(
     Ok(())
 }
 
+#[derive(Default)]
 struct SpoolPosting {
-    term: String,
+    term: Vec<u8>,
     posting: BuildPosting,
     field: IndexedField,
 }
 
-trait ShardRecord: Sized {
+trait ShardRecord: Sized + Default {
     fn key(&self) -> &[u8];
-    fn read(input: &mut dyn Read) -> Result<Option<Self>>;
+    fn read_into<R: Read>(input: &mut R, record: &mut Self) -> Result<bool>;
     fn write(&self, output: &mut dyn Write) -> Result<()>;
 }
 
 impl ShardRecord for SpoolPosting {
     fn key(&self) -> &[u8] {
-        self.term.as_bytes()
+        &self.term
     }
 
-    fn read(input: &mut dyn Read) -> Result<Option<Self>> {
-        read_spool_posting(input)
+    fn read_into<R: Read>(input: &mut R, record: &mut Self) -> Result<bool> {
+        read_spool_posting(input, record)
     }
 
     fn write(&self, output: &mut dyn Write) -> Result<()> {
@@ -741,15 +793,14 @@ impl ShardRecord for SpoolPosting {
 
 fn write_spool_posting(
     output: &mut (impl Write + ?Sized),
-    term: &str,
+    term: &[u8],
     posting: BuildPosting,
     field: IndexedField,
 ) -> Result<()> {
-    let term_bytes = term.as_bytes();
-    let term_length = u16::try_from(term_bytes.len())
+    let term_length = u16::try_from(term.len())
         .map_err(|_| Error::InvalidInput("term exceeds 65,535 bytes".to_string()))?;
     output.write_all(&term_length.to_le_bytes())?;
-    output.write_all(term_bytes)?;
+    output.write_all(term)?;
     output.write_all(&[field as u8])?;
     output.write_all(&posting.id.to_le_bytes())?;
     output.write_all(&posting.position_offset.to_le_bytes())?;
@@ -758,10 +809,25 @@ fn write_spool_posting(
     Ok(())
 }
 
-fn read_spool_posting(input: &mut (impl Read + ?Sized)) -> Result<Option<SpoolPosting>> {
+fn read_spool_bytes(input: &mut impl Read, length: usize, output: &mut Vec<u8>) -> Result<()> {
+    output.clear();
+    output.reserve(length);
+    let limit = u64::try_from(length)
+        .map_err(|_| Error::Corrupt("spool record length exceeds u64".to_string()))?;
+    let read = input.by_ref().take(limit).read_to_end(output)?;
+    if read != length {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "spool record is truncated",
+        )));
+    }
+    Ok(())
+}
+
+fn read_spool_posting(input: &mut impl Read, record: &mut SpoolPosting) -> Result<bool> {
     let mut length_bytes = [0_u8; 2];
     if input.read(&mut length_bytes[..1])? == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     input.read_exact(&mut length_bytes[1..])?;
     let length = usize::from(u16::from_le_bytes(length_bytes));
@@ -770,13 +836,15 @@ fn read_spool_posting(input: &mut (impl Read + ?Sized)) -> Result<Option<SpoolPo
             "posting shard contains an empty term".to_string(),
         ));
     }
-    let mut term = vec![0_u8; length];
-    input.read_exact(&mut term)?;
-    let term = String::from_utf8(term)
-        .map_err(|_| Error::Corrupt("posting shard term is not UTF-8".to_string()))?;
+    read_spool_bytes(input, length, &mut record.term)?;
+    if std::str::from_utf8(&record.term).is_err() {
+        return Err(Error::Corrupt(
+            "posting shard term is not UTF-8".to_string(),
+        ));
+    }
     let mut encoded = [0_u8; 13];
     input.read_exact(&mut encoded)?;
-    let field = match encoded[0] {
+    record.field = match encoded[0] {
         0 => IndexedField::Text,
         1 => IndexedField::Title,
         _ => {
@@ -785,32 +853,50 @@ fn read_spool_posting(input: &mut (impl Read + ?Sized)) -> Result<Option<SpoolPo
             ));
         }
     };
-    Ok(Some(SpoolPosting {
-        term,
-        posting: BuildPosting {
-            id: u32::from_le_bytes(encoded[1..5].try_into().expect("posting id bytes")),
-            position_offset: u32::from_le_bytes(
-                encoded[5..9].try_into().expect("posting offset bytes"),
-            ),
-            position_length: u16::from_le_bytes(
-                encoded[9..11].try_into().expect("posting length bytes"),
-            ),
-            frequency: u16::from_le_bytes(
-                encoded[11..13].try_into().expect("posting frequency bytes"),
-            ),
-        },
-        field,
-    }))
+    record.posting = BuildPosting {
+        id: u32::from_le_bytes(
+            encoded[1..5]
+                .try_into()
+                .map_err(|_| Error::Corrupt("posting shard id is truncated".to_string()))?,
+        ),
+        position_offset: u32::from_le_bytes(
+            encoded[5..9]
+                .try_into()
+                .map_err(|_| Error::Corrupt("posting shard offset is truncated".to_string()))?,
+        ),
+        position_length: u16::from_le_bytes(
+            encoded[9..11]
+                .try_into()
+                .map_err(|_| Error::Corrupt("posting shard length is truncated".to_string()))?,
+        ),
+        frequency: u16::from_le_bytes(
+            encoded[11..13]
+                .try_into()
+                .map_err(|_| Error::Corrupt("posting shard frequency is truncated".to_string()))?,
+        ),
+    };
+    Ok(true)
 }
 
 fn read_posting_shard(path: &Path) -> Result<HashMap<String, TermBuild>> {
     let mut input = BufReader::new(ColdReader::open(path)?);
     let mut terms = HashMap::<String, TermBuild>::new();
-    while let Some(record) = read_spool_posting(&mut input)? {
-        let lists = terms.entry(record.term).or_default();
-        match record.field {
-            IndexedField::Text => lists.text.push(record.posting),
-            IndexedField::Title => lists.title.push(record.posting),
+    let mut record = SpoolPosting::default();
+    while read_spool_posting(&mut input, &mut record)? {
+        let term = std::str::from_utf8(&record.term)
+            .map_err(|_| Error::Corrupt("posting shard term is not UTF-8".to_string()))?;
+        if let Some(lists) = terms.get_mut(term) {
+            match record.field {
+                IndexedField::Text => lists.text.push(record.posting),
+                IndexedField::Title => lists.title.push(record.posting),
+            }
+        } else {
+            let mut lists = TermBuild::default();
+            match record.field {
+                IndexedField::Text => lists.text.push(record.posting),
+                IndexedField::Title => lists.title.push(record.posting),
+            }
+            terms.insert(term.to_owned(), lists);
         }
     }
     Ok(terms)
@@ -1007,11 +1093,10 @@ mod tests {
     fn spool_field_discriminator_round_trips_and_rejects_unknown_values() {
         for field in [IndexedField::Text, IndexedField::Title] {
             let mut bytes = Vec::new();
-            write_spool_posting(&mut bytes, "term", posting(), field).unwrap();
-            let decoded = read_spool_posting(&mut Cursor::new(&bytes))
-                .unwrap()
-                .unwrap();
-            assert_eq!(decoded.term, "term");
+            write_spool_posting(&mut bytes, b"term", posting(), field).unwrap();
+            let mut decoded = SpoolPosting::default();
+            assert!(read_spool_posting(&mut Cursor::new(&bytes), &mut decoded).unwrap());
+            assert_eq!(decoded.term, b"term");
             assert_eq!(decoded.field, field);
             assert_eq!(decoded.posting.id, 7);
             assert_eq!(decoded.posting.position_offset, 11);
@@ -1020,12 +1105,51 @@ mod tests {
         }
 
         let mut invalid = Vec::new();
-        write_spool_posting(&mut invalid, "term", posting(), IndexedField::Text).unwrap();
+        write_spool_posting(&mut invalid, b"term", posting(), IndexedField::Text).unwrap();
         invalid[2 + "term".len()] = 2;
+        let mut decoded = SpoolPosting::default();
         assert!(matches!(
-            read_spool_posting(&mut Cursor::new(invalid)),
+            read_spool_posting(&mut Cursor::new(invalid), &mut decoded),
             Err(Error::Corrupt(_))
         ));
+
+        let mut truncated = Vec::new();
+        write_spool_posting(&mut truncated, b"term", posting(), IndexedField::Text).unwrap();
+        truncated.pop();
+        let mut decoded = SpoolPosting::default();
+        assert!(matches!(
+            read_spool_posting(&mut Cursor::new(truncated), &mut decoded),
+            Err(Error::Io(_))
+        ));
+    }
+
+    #[test]
+    fn posting_write_leaves_no_temporary_payloads_in_the_generation() {
+        let root = tempdir().unwrap();
+        let chunks_path = root.path().join("chunks.jsonl");
+        let channels_path = root.path().join("channels.jsonl");
+        let index_path = root.path().join("index");
+        fs::write(
+            &chunks_path,
+            concat!(
+                r#"{"id":"a-1","video_id":"a","title":"Rust performance","text":"a compact inverted search index","youtuber_handle":"@one","t_start_ms":1000}"#,
+                "\n",
+                r#"{"id":"a-2","video_id":"a","title":"Rust performance","text":"memory mapped search is fast","youtuber_handle":"@one","t_start_ms":30000}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&channels_path, "{\"id\":\"one\",\"handle\":\"@one\"}\n").unwrap();
+        build_index(&chunks_path, &channels_path, &index_path).unwrap();
+        let leftovers = fs::read_dir(&index_path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains("payload"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(index_path.join("postings.bin").exists());
+        assert!(index_path.join("positions.bin").exists());
+        assert!(index_path.join("positions.full.bin").exists());
     }
 
     /// The terms of each shard after splitting a spool of these postings.
@@ -1045,8 +1169,9 @@ mod tests {
             let length = fs::metadata(&path).unwrap().len();
             let mut input = BufReader::new(File::open(path).unwrap());
             let mut shard = Vec::new();
-            while let Some(record) = read_spool_posting(&mut input).unwrap() {
-                shard.push(record.term);
+            let mut record = SpoolPosting::default();
+            while read_spool_posting(&mut input, &mut record).unwrap() {
+                shard.push(String::from_utf8(record.term.clone()).unwrap());
             }
             assert!(length <= limit || shard.iter().all(|term| *term == shard[0]));
             shards.push(shard);

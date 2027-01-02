@@ -496,9 +496,10 @@ struct RelevanceRank {
     ordered_phrase: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub(super) enum IndexedField {
+    #[default]
     Text = 0,
     Title = 1,
 }
