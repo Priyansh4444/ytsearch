@@ -1,0 +1,67 @@
+/// The C interface `youtube_raw_search` links. `used` is the bytes written.
+namespace ytsearch.query.abi
+
+priv fn put_u8(mut out: Vec<u8>, value: u8) { out.push(value) }
+
+priv fn put_u32(mut out: Vec<u8>, value: u32) { out.push_u32_le(value) }
+
+priv fn put_str(mut out: Vec<u8>, value: str) {
+    put_u32(mut out, value.len().to_u32())
+    out.push_bytes(std.bytes.of_str(value))
+}
+
+priv fn put_tokens(mut out: Vec<u8>, tokens: Vec<str>) {
+    put_u32(mut out, tokens.len().to_u32())
+    for token in tokens { put_str(mut out, token) }
+}
+
+priv fn put_phrases(mut out: Vec<u8>, phrases: Vec<Vec<str>>) {
+    put_u32(mut out, phrases.len().to_u32())
+    for phrase in phrases { put_tokens(mut out, phrase) }
+}
+
+priv fn copy_out(bytes: Vec<u8>, mut out: [u8], mut used: u64) -> bool {
+    if bytes.len() > out.len() { return false }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    used = bytes.len()
+    true
+}
+
+priv fn encode_query(result: ytsearch.query.QueryResult) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_u8(mut out, result.error)
+    if result.error != 0 { return move out }
+    put_tokens(mut out, result.parsed.terms)
+    put_tokens(mut out, result.parsed.sequence)
+    put_phrases(mut out, result.parsed.phrases)
+    put_tokens(mut out, result.parsed.excluded_terms)
+    put_phrases(mut out, result.parsed.excluded_phrases)
+    move out
+}
+
+priv fn encode_filter(result: ytsearch.query.FilterResult) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_u8(mut out, result.error)
+    if result.error == ytsearch.query.ERR_FILTER_FIELD { put_str(mut out, result.field) }
+    if result.error != 0 { return move out }
+    put_str(mut out, result.field)
+    put_u32(mut out, result.value_start.to_u32())
+    put_u32(mut out, result.value_len.to_u32())
+    move out
+}
+
+@export("ytsearch_query_parse")
+pub fn parse(text: [u8], max_phrase_tokens: u32, mut out: [u8], mut used: u64) -> bool {
+    match try std.text.from_utf8_slice(text) {
+        .Ok(value) => copy_out(encode_query(ytsearch.query.parse_query(value, max_phrase_tokens.to_u64())), mut out, mut used)
+        .Err(_) => false
+    }
+}
+
+@export("ytsearch_query_filter")
+pub fn filter(text: [u8], max_value_bytes: u32, mut out: [u8], mut used: u64) -> bool {
+    match try std.text.from_utf8_slice(text) {
+        .Ok(value) => copy_out(encode_filter(ytsearch.query.parse_filter(value, max_value_bytes.to_u64())), mut out, mut used)
+        .Err(_) => false
+    }
+}

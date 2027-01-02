@@ -1,0 +1,6 @@
+/// Parses a search query and a `filter_by` value once per request.
+Package {
+    name: "ytsearch.query"
+    src: "."
+    ffi: Ffi { symbols: ["ytsearch_query_*"] }
+}

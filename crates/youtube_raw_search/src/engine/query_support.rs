@@ -389,166 +389,116 @@ fn merge_sorted<T: Copy>(
     output
 }
 
+unsafe extern "C" {
+    fn ytsearch_query_parse(
+        text: *const u8,
+        text_len: usize,
+        max_phrase_tokens: u32,
+        out: *mut u8,
+        out_len: usize,
+        used: *mut u64,
+    ) -> bool;
+    fn ytsearch_query_filter(
+        text: *const u8,
+        text_len: usize,
+        max_value_bytes: u32,
+        out: *mut u8,
+        out_len: usize,
+        used: *mut u64,
+    ) -> bool;
+}
+
+fn parser_trap() -> Error {
+    Error::InvalidInput("query parser failed".to_string())
+}
+
+fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
+    let end = at.saturating_add(4);
+    let slice = bytes.get(*at..end).ok_or_else(parser_trap)?;
+    *at = end;
+    Ok(u32::from_le_bytes(
+        slice.try_into().map_err(|_| parser_trap())?,
+    ))
+}
+
+fn read_str(bytes: &[u8], at: &mut usize) -> Result<String> {
+    let len = usize::try_from(read_u32(bytes, at)?).map_err(|_| parser_trap())?;
+    let end = at.saturating_add(len);
+    let slice = bytes.get(*at..end).ok_or_else(parser_trap)?;
+    *at = end;
+    String::from_utf8(slice.to_vec()).map_err(|_| parser_trap())
+}
+
+fn read_tokens(bytes: &[u8], at: &mut usize) -> Result<Vec<String>> {
+    let count = usize::try_from(read_u32(bytes, at)?).map_err(|_| parser_trap())?;
+    let mut tokens = Vec::with_capacity(count);
+    for _ in 0..count {
+        tokens.push(read_str(bytes, at)?);
+    }
+    Ok(tokens)
+}
+
+fn read_phrases(bytes: &[u8], at: &mut usize) -> Result<Vec<Vec<String>>> {
+    let count = usize::try_from(read_u32(bytes, at)?).map_err(|_| parser_trap())?;
+    let mut phrases = Vec::with_capacity(count);
+    for _ in 0..count {
+        phrases.push(read_tokens(bytes, at)?);
+    }
+    Ok(phrases)
+}
+
+fn query_error(code: u8) -> Error {
+    let message = match code {
+        1 => "query contains an unterminated quoted phrase".to_string(),
+        2 => "quoted phrase must contain at least one searchable token".to_string(),
+        3 => format!("quoted phrase exceeds {MAX_PHRASE_TOKENS} tokens"),
+        4 => "negative marker must directly prefix a searchable token".to_string(),
+        _ => "query parser failed".to_string(),
+    };
+    Error::InvalidInput(message)
+}
+
+/// Parses phrases, exclusions and tokens. The Blood package `blood/query` owns
+/// the walk; this wrapper keeps the crate's `ParsedQuery` contract.
 pub(super) fn parse_query(value: &str) -> Result<ParsedQuery> {
-    let mut parser = QueryParser::default();
-    let mut segment = String::new();
-    let mut quoted = false;
-    let mut quote_excluded = false;
-    let mut allow_leading_exclusion = true;
-    let mut characters = value.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character == '\\'
-            && characters
-                .peek()
-                .is_some_and(|next| matches!(next, '"' | '\\'))
-        {
-            segment.push(characters.next().expect("peeked escaped character"));
-            continue;
-        }
-        if character == '"' {
-            if quoted {
-                record_quoted_segment(&mut segment, quote_excluded, &mut parser)?;
-                quoted = false;
-                allow_leading_exclusion = false;
-            } else {
-                quote_excluded = take_negative_phrase_marker(&mut segment, allow_leading_exclusion);
-                record_unquoted_segment(&mut segment, allow_leading_exclusion, &mut parser)?;
-                quoted = true;
-            }
-        } else {
-            segment.push(character);
-        }
-    }
-    if quoted {
-        return Err(Error::InvalidInput(
-            "query contains an unterminated quoted phrase".to_string(),
-        ));
-    }
-    record_unquoted_segment(&mut segment, allow_leading_exclusion, &mut parser)?;
-    Ok(ParsedQuery {
-        terms: parser.terms,
-        sequence: parser.sequence,
-        phrases: parser.phrases,
-        excluded_terms: parser.excluded_terms,
-        excluded_phrases: parser.excluded_phrases,
-    })
-}
-
-fn record_quoted_segment(
-    segment: &mut String,
-    excluded: bool,
-    parser: &mut QueryParser,
-) -> Result<()> {
-    let tokens = ordered_tokens(segment);
-    segment.clear();
-    if tokens.is_empty() {
-        return Err(Error::InvalidInput(
-            "quoted phrase must contain at least one searchable token".to_string(),
-        ));
-    }
-    if tokens.len() > MAX_PHRASE_TOKENS {
-        return Err(Error::InvalidInput(format!(
-            "quoted phrase exceeds {MAX_PHRASE_TOKENS} tokens"
-        )));
-    }
-    if excluded {
-        if tokens.len() == 1 {
-            let token = tokens.into_iter().next().expect("one quoted token");
-            if parser.excluded_seen.insert(token.clone()) {
-                parser.excluded_terms.push(token);
-            }
-        } else if !parser.excluded_phrases.contains(&tokens) {
-            parser.excluded_phrases.push(tokens);
-        }
-    } else {
-        for token in &tokens {
-            if parser.seen.insert(token.clone()) {
-                parser.terms.push(token.clone());
-            }
-        }
-        parser.phrases.push(tokens);
-    }
-    Ok(())
-}
-
-fn record_unquoted_segment(
-    segment: &mut String,
-    allow_leading_exclusion: bool,
-    parser: &mut QueryParser,
-) -> Result<()> {
-    for (token, excluded) in signed_tokens(segment, allow_leading_exclusion)? {
-        if excluded {
-            if parser.excluded_seen.insert(token.clone()) {
-                parser.excluded_terms.push(token);
-            }
-        } else {
-            if parser.seen.insert(token.clone()) {
-                parser.terms.push(token.clone());
-            }
-            parser.sequence.push(token);
-        }
-    }
-    segment.clear();
-    Ok(())
-}
-
-fn take_negative_phrase_marker(segment: &mut String, allow_leading_exclusion: bool) -> bool {
-    let Some(marker_index) = segment.len().checked_sub(1) else {
-        return false;
+    let mut out = vec![0_u8; value.len().saturating_mul(24).saturating_add(256)];
+    let mut used = 0_u64;
+    // SAFETY: `value` is readable for its length, `out` is exclusive, and the
+    // callee keeps neither pointer. A trap inside Blood returns false.
+    let parsed = unsafe {
+        ytsearch_query_parse(
+            value.as_ptr(),
+            value.len(),
+            u32::try_from(MAX_PHRASE_TOKENS).unwrap_or(u32::MAX),
+            out.as_mut_ptr(),
+            out.len(),
+            &raw mut used,
+        )
     };
-    if segment.as_bytes()[marker_index] != b'-' {
-        return false;
+    if !parsed {
+        return Err(parser_trap());
     }
-    let valid = if marker_index == 0 {
-        allow_leading_exclusion
-    } else {
-        segment[..marker_index]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
+    let used = usize::try_from(used).map_err(|_| parser_trap())?;
+    let bytes = out.get(..used).ok_or_else(parser_trap)?;
+    let (&code, rest) = bytes.split_first().ok_or_else(parser_trap)?;
+    if code != 0 {
+        return Err(query_error(code));
+    }
+    let mut at = 0;
+    let parsed = ParsedQuery {
+        terms: read_tokens(rest, &mut at)?,
+        sequence: read_tokens(rest, &mut at)?,
+        phrases: read_phrases(rest, &mut at)?,
+        excluded_terms: read_tokens(rest, &mut at)?,
+        excluded_phrases: read_phrases(rest, &mut at)?,
     };
-    if valid {
-        segment.truncate(marker_index);
+    if at != rest.len() {
+        return Err(parser_trap());
     }
-    valid
+    Ok(parsed)
 }
 
-fn signed_tokens(value: &str, allow_leading_exclusion: bool) -> Result<Vec<(String, bool)>> {
-    let mut output = Vec::new();
-    let mut token = String::new();
-    let mut excluded = false;
-    let mut can_exclude = allow_leading_exclusion;
-    for character in value.chars() {
-        if character.is_alphanumeric() {
-            token.extend(character.to_lowercase());
-            can_exclude = false;
-        } else if character == '-' && token.is_empty() && can_exclude {
-            excluded = true;
-            can_exclude = false;
-        } else {
-            if excluded && token.is_empty() {
-                return Err(Error::InvalidInput(
-                    "negative marker must directly prefix a searchable token".to_string(),
-                ));
-            }
-            if !token.is_empty() {
-                output.push((std::mem::take(&mut token), excluded));
-                excluded = false;
-            }
-            can_exclude = character.is_whitespace();
-        }
-    }
-    if excluded && token.is_empty() {
-        return Err(Error::InvalidInput(
-            "negative marker must directly prefix a searchable token".to_string(),
-        ));
-    }
-    if !token.is_empty() {
-        output.push((token, excluded));
-    }
-    Ok(output)
-}
-
+#[cfg(test)]
 pub(super) fn ordered_tokens(value: &str) -> Vec<String> {
     ordered_token_slices(value)
         .into_iter()
@@ -1030,60 +980,65 @@ pub(super) fn result_window(params: &SearchParams) -> (usize, usize) {
     ((page - 1).saturating_mul(limit), limit)
 }
 
+fn filter_error(code: u8, field: &str) -> Error {
+    let message = match code {
+        5 => "filter_by must use an exact := filter".to_string(),
+        6 => format!("unsupported filter_by field: {field}"),
+        7 => "compound filter_by expressions are unsupported".to_string(),
+        8 => "filter_by has malformed backticks".to_string(),
+        9 => "filter_by value cannot be empty".to_string(),
+        10 => format!("filter_by value exceeds {MAX_FILTER_VALUE_BYTES} bytes"),
+        _ => "query parser failed".to_string(),
+    };
+    Error::InvalidInput(message)
+}
+
+/// Parses `filter_by`. Blood returns byte offsets into `filter` so the value
+/// can stay borrowed.
 pub(super) fn parse_filter(filter: Option<&str>) -> Result<Option<(&str, &str)>> {
     let Some(filter) = filter else {
         return Ok(None);
     };
-    let (field, value) = filter
-        .split_once(":=")
-        .ok_or_else(|| Error::InvalidInput("filter_by must use an exact := filter".to_string()))?;
-    let field = field.trim();
-    if !matches!(field, "video_id" | "youtuber_handle") {
-        return Err(Error::InvalidInput(format!(
-            "unsupported filter_by field: {field}"
-        )));
-    }
-    let value = value.trim();
-    if value.contains(":=")
-        || value.contains("&&")
-        || value.contains("||")
-        || value.chars().any(|character| {
-            matches!(
-                character,
-                '[' | ']' | '(' | ')' | '{' | '}' | ',' | '<' | '>'
-            )
-        })
-    {
-        return Err(Error::InvalidInput(
-            "compound filter_by expressions are unsupported".to_string(),
-        ));
-    }
-    let value = match (value.strip_prefix('`'), value.strip_suffix('`')) {
-        (Some(without_prefix), Some(_)) => without_prefix
-            .strip_suffix('`')
-            .ok_or_else(|| Error::InvalidInput("filter_by has malformed backticks".to_string()))?,
-        (None, None) => value,
-        _ => {
-            return Err(Error::InvalidInput(
-                "filter_by has malformed backticks".to_string(),
-            ));
-        }
+    let mut out = vec![0_u8; filter.len().saturating_add(64)];
+    let mut used = 0_u64;
+    // SAFETY: as in `parse_query`.
+    let parsed = unsafe {
+        ytsearch_query_filter(
+            filter.as_ptr(),
+            filter.len(),
+            u32::try_from(MAX_FILTER_VALUE_BYTES).unwrap_or(u32::MAX),
+            out.as_mut_ptr(),
+            out.len(),
+            &raw mut used,
+        )
     };
-    if value.contains('`') {
-        return Err(Error::InvalidInput(
-            "filter_by has malformed backticks".to_string(),
-        ));
+    if !parsed {
+        return Err(parser_trap());
     }
-    if value.is_empty() {
-        return Err(Error::InvalidInput(
-            "filter_by value cannot be empty".to_string(),
-        ));
+    let used = usize::try_from(used).map_err(|_| parser_trap())?;
+    let bytes = out.get(..used).ok_or_else(parser_trap)?;
+    let (&code, rest) = bytes.split_first().ok_or_else(parser_trap)?;
+    let mut at = 0;
+    if code == 6 {
+        let field = read_str(rest, &mut at)?;
+        return Err(filter_error(code, &field));
     }
-    if value.len() > MAX_FILTER_VALUE_BYTES {
-        return Err(Error::InvalidInput(format!(
-            "filter_by value exceeds {MAX_FILTER_VALUE_BYTES} bytes"
-        )));
+    if code != 0 {
+        return Err(filter_error(code, ""));
     }
+    let field = read_str(rest, &mut at)?;
+    let start = usize::try_from(read_u32(rest, &mut at)?).map_err(|_| parser_trap())?;
+    let len = usize::try_from(read_u32(rest, &mut at)?).map_err(|_| parser_trap())?;
+    if at != rest.len() {
+        return Err(parser_trap());
+    }
+    let end = start.saturating_add(len);
+    let value = filter.get(start..end).ok_or_else(parser_trap)?;
+    let field = match field.as_str() {
+        "video_id" => "video_id",
+        "youtuber_handle" => "youtuber_handle",
+        _ => return Err(parser_trap()),
+    };
     Ok(Some((field, value)))
 }
 

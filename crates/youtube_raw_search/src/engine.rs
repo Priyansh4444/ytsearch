@@ -351,22 +351,12 @@ struct PhraseCursor<'a> {
     positions: Vec<u32>,
 }
 
+#[derive(Debug)]
 struct ParsedQuery {
     terms: Vec<String>,
     // Unquoted tokens in query order, duplicates kept. `terms` is the distinct
     // set used for matching; ordered-phrase evidence needs the real sequence,
     // or "the end of the world" would be judged as "the end of world".
-    sequence: Vec<String>,
-    phrases: Vec<Vec<String>>,
-    excluded_terms: Vec<String>,
-    excluded_phrases: Vec<Vec<String>>,
-}
-
-#[derive(Default)]
-struct QueryParser {
-    seen: HashSet<String>,
-    excluded_seen: HashSet<String>,
-    terms: Vec<String>,
     sequence: Vec<String>,
     phrases: Vec<Vec<String>>,
     excluded_terms: Vec<String>,
