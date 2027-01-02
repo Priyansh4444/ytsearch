@@ -386,4 +386,64 @@ mod tests {
             assert_eq!(written, 0, "malformed tape reported a length");
         }
     }
+
+    #[test]
+    #[ignore = "measurement: SEARCH_JSON=response.json MEASURE_OUT=out.txt cargo test -p youtube_search_service --release --lib json::tests::measure_serialize_component -- --ignored --exact"]
+    fn measure_serialize_component() {
+        let value: Value = std::env::var("SEARCH_JSON").map_or_else(
+            |_| {
+                json!({
+                    "found": 21,
+                    "hits": (0..21).map(|i| json!({
+                        "document": {
+                            "id": format!("vid_{i}"),
+                            "text": "the end of the world and then fire",
+                            "title": "The end explained",
+                        },
+                        "highlight": {"snippet": "the <mark>end</mark> of the world"},
+                    })).collect::<Vec<_>>(),
+                })
+            },
+            |path| {
+                serde_json::from_slice(&std::fs::read(path).expect("SEARCH_JSON")).expect("json")
+            },
+        );
+        let expected = serde_json::to_vec(&value).expect("serde");
+        let actual = serialize_response(&value).expect("blood");
+        assert_eq!(actual, expected);
+
+        let iters = 2_000_u32;
+        for _ in 0..50 {
+            let _ = serde_json::to_vec(&value).expect("serde");
+            let _ = serialize_response(&value).expect("blood");
+        }
+        let started = std::time::Instant::now();
+        let mut checksum = 0_u64;
+        for _ in 0..iters {
+            let len = u64::try_from(serde_json::to_vec(&value).expect("serde").len()).expect("len");
+            checksum = checksum.wrapping_add(len);
+        }
+        let serde_ns = started
+            .elapsed()
+            .as_nanos()
+            .checked_div(u128::from(iters))
+            .expect("iters");
+        let started = std::time::Instant::now();
+        for _ in 0..iters {
+            let len = u64::try_from(serialize_response(&value).expect("blood").len()).expect("len");
+            checksum = checksum.wrapping_add(len);
+        }
+        let blood_ns = started
+            .elapsed()
+            .as_nanos()
+            .checked_div(u128::from(iters))
+            .expect("iters");
+        let report = format!(
+            "serialize bytes={} iters={iters} serde_ns={serde_ns} blood_ns={blood_ns} checksum={checksum}\n",
+            expected.len()
+        );
+        if let Ok(path) = std::env::var("MEASURE_OUT") {
+            std::fs::write(path, report).expect("MEASURE_OUT");
+        }
+    }
 }

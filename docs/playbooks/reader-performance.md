@@ -90,6 +90,17 @@ time: with both readers pinned to the P-cores, an A/A run agrees within about
 
 ## Facts
 
+Measured 2027-01-02 on a Cloud Agent VM (4 CPUs, schema-9 fixture, 559 documents)
+after moving search-response JSON to Blood 0.0.30. There was no production index
+on this machine:
+
+- The writer is one Blood call per request. A 54,151-byte highlighted fixture
+  response took 173 µs in Blood and 54 µs in `serde_json` (median of 7 release
+  runs). Whole-search p50 for that request was 1.576 ms against 1.559 ms.
+  129 fixture responses were byte-identical to master. The stripped reader grew
+  from 7,957,112 to 8,096,760 bytes. Idle RSS on the fixture was 8,064 KiB
+  against 8,356 KiB.
+
 Measured 2027-01-01 on a Fly performance-4x machine, moving loops to Blood 0.0.30
 (9.87M documents in schema 10, 1,330 requests, all responses equal):
 
