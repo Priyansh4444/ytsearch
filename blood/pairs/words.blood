@@ -1,0 +1,144 @@
+/// Finds where two common words are next to each other. The common words are
+/// numbered from 0 in byte order, and the pair of `left` and `right` has the
+/// number `left * words + right`, so pairs sort by their words.
+///
+/// A word is a run of letters and digits in lower case. Only ASCII is folded
+/// and split here; every byte from 128 on counts as a letter. The caller hands
+/// over other text already in lower case and with spaces between its words.
+///
+/// Every function here is total: any input gives a result or false, never a trap.
+namespace ytsearch.pairs
+
+/// A record is a pair, a line and where in the line the pair ends, each a
+/// 32-bit little-endian number.
+pub const RECORD_BYTES: u64 = 12
+/// More words than this would need pair numbers over 32 bits.
+pub const MOST_WORDS: u64 = 65535
+
+priv const NO_WORD: u32 = 4294967295u32
+
+/// A letter or digit in lower case, 0 for what separates words.
+priv const FOLDED: [u8; 256] = folded()
+
+priv fn folded() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        let byte = i.to_u8()
+        if byte >= 128 || std.text.is_ascii_alnum(byte) { out[i] = std.text.ascii_lower(byte) }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(hash: u32, byte: u8) -> u32 { (hash ^ byte.to_u32()) * 2654435769u32 }
+
+@inline(always)
+priv fn first_slot(hash: u32, slots: u64) -> u64 { (hash ^ (hash >> 15)).to_u64() & (slots - 1) }
+
+/// Whether `table` has a power of two of slots, two numbers each, for `words`.
+priv fn fits(table: [u32], words: u64) -> bool {
+    let slots = table.len() / 2
+    words <= MOST_WORDS && slots > words && table.len() % 2 == 0 && slots & (slots - 1) == 0
+}
+
+/// Fills `table` for `scan`. `words` has the words one after another, in lower
+/// case and byte order, and `ends` where each of them ends. A slot of the table
+/// has the hash of a word and the word's number plus one, or zeros.
+/// False if the parts do not fit together.
+pub fn index(words: [u8], ends: [u32], mut table: [u32]) -> bool {
+    if !fits(table, ends.len()) { return false }
+    for i in 0..table.len() { table[i] = 0 }
+    let slots = table.len() / 2
+    let start: u64 = 0
+    for word in 0..ends.len() {
+        let end = ends[word].to_u64()
+        if end <= start || end > words.len() { return false }
+        let hash: u32 = 0
+        for i in start..end { hash = mix(hash, words[i]) }
+        let slot = first_slot(hash, slots)
+        while table[slot * 2 + 1] != 0 { slot = (slot + 1) & (slots - 1) }
+        table[slot * 2] = hash
+        table[slot * 2 + 1] = word.to_u32() + 1
+        start = end
+    }
+    start == words.len()
+}
+
+/// Whether the bytes of `text` from `start` up to `end` are this word.
+@inline(always)
+priv fn is_word(text: [u8], start: u64, end: u64, words: [u8], ends: [u32], word: u64) -> bool {
+    if word >= ends.len() { return false }
+    let from = if word == 0 { 0u64 } else { ends[word - 1].to_u64() }
+    let to = ends[word].to_u64()
+    if to < from || to > words.len() || to - from != end - start { return false }
+    for i in 0..end - start {
+        if FOLDED[text[start + i].to_u64()] != words[from + i] { return false }
+    }
+    true
+}
+
+/// The number of the common word at `start..end` of `text`, or `NO_WORD`.
+@inline(always)
+priv fn find(text: [u8], start: u64, end: u64, hash: u32, words: [u8], ends: [u32], table: [u32]) -> u32 {
+    let slots = table.len() / 2
+    let slot = first_slot(hash, slots)
+    for _ in 0..slots {
+        let word = table[slot * 2 + 1]
+        if word == 0 { return NO_WORD }
+        if table[slot * 2] == hash && is_word(text, start, end, words, ends, word.to_u64() - 1) { return word - 1 }
+        slot = (slot + 1) & (slots - 1)
+    }
+    NO_WORD
+}
+
+/// Writes a record to `records`, from byte `used` on, for every two common
+/// words next to each other in `text`, and moves `used` past them. The end of a
+/// pair is how many words of the line come before its right word.
+/// False if `records` might be too short or the word table does not fit.
+pub fn scan(
+    text: [u8],
+    line: u32,
+    words: [u8],
+    ends: [u32],
+    table: [u32],
+    mut records: [u8],
+    mut used: u64,
+) -> bool {
+    if !fits(table, ends.len()) || text.len() > std.u32.MAX.to_u64() { return false }
+    // A pair needs a word more than the last one, and so two more bytes.
+    if used > records.len() || (records.len() - used) / RECORD_BYTES < text.len() / 2 { return false }
+    let count = ends.len().to_u32()
+    let at: u64 = 0
+    let position: u32 = 0
+    let left = NO_WORD
+    while at < text.len() {
+        let byte = FOLDED[text[at].to_u64()]
+        if byte == 0 {
+            at = at + 1
+            continue
+        }
+        let start = at
+        let hash: u32 = 0
+        while byte != 0 {
+            hash = mix(hash, byte)
+            at = at + 1
+            byte = if at < text.len() { FOLDED[text[at].to_u64()] } else { 0u8 }
+        }
+        let right = find(text, start, at, hash, words, ends, table)
+        if left != NO_WORD && right != NO_WORD {
+            write(mut records, used, left * count + right, line, position)
+            used = used + RECORD_BYTES
+        }
+        left = right
+        position = position + 1
+    }
+    true
+}
+
+@inline(always)
+priv fn write(mut records: [u8], at: u64, pair: u32, line: u32, end: u32) {
+    std.bytes.store_u32_le_slice(mut records, at, pair)
+    std.bytes.store_u32_le_slice(mut records, at + 4, line)
+    std.bytes.store_u32_le_slice(mut records, at + 8, end)
+}

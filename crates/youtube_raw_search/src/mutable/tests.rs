@@ -322,6 +322,80 @@ fn exported_snapshot_is_immutable_and_sequence_exact() {
 }
 
 #[test]
+fn export_pins_its_sequence_while_the_store_keeps_accepting_mutations() {
+    let directory = tempdir().unwrap();
+    let export_path = directory.path().join("publication.sqlite3");
+    let store = MutationStore::open(&directory.path().join("mutations.sqlite3")).unwrap();
+    let body = "a line of a transcript ".repeat(20_000);
+    for index in 0..16 {
+        let id = format!("video-{index:02}");
+        store
+            .replace_video(
+                VideoReplacement::new(&id, &[chunk(&id, &body)]).unwrap(),
+                &format!("before-{index}"),
+            )
+            .unwrap();
+    }
+
+    let mut during = 0_u64;
+    let export = std::thread::scope(|scope| {
+        let export = scope.spawn(|| store.export_snapshot(&export_path).unwrap());
+        while !export.is_finished() {
+            store
+                .replace_video(
+                    VideoReplacement::new("video-00", &[chunk("video-00", "new text")]).unwrap(),
+                    &format!("during-{during}"),
+                )
+                .unwrap();
+            during += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        export.join().unwrap()
+    });
+
+    assert!(during > 0);
+    let snapshot_store = MutationStore::open_snapshot_read_only(&export_path).unwrap();
+    let snapshot = snapshot_store.snapshot().unwrap();
+    assert_eq!(snapshot.through_sequence, export.through_sequence);
+    assert!(export.through_sequence < store.last_sequence().unwrap());
+    assert_eq!(snapshot.videos.len(), 16);
+    assert_eq!(
+        snapshot.videos[15].chunks.as_deref(),
+        Some([chunk("video-15", &body)].as_slice())
+    );
+    assert_eq!(export.blake3, hash_file(&export_path).unwrap());
+}
+
+#[test]
+fn export_does_not_wait_for_the_store_and_so_never_blocks_it() {
+    let directory = tempdir().unwrap();
+    let export_path = directory.path().join("publication.sqlite3");
+    let store = MutationStore::open(&directory.path().join("mutations.sqlite3")).unwrap();
+    store
+        .replace_video(
+            VideoReplacement::new("video-1", &[chunk("video-1", "text")]).unwrap(),
+            "replace-video-1",
+        )
+        .unwrap();
+
+    let (sender, finished) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let held = store.connection().unwrap();
+        scope.spawn(|| sender.send(store.export_snapshot(&export_path)).unwrap());
+        let export = finished.recv_timeout(std::time::Duration::from_secs(20));
+        // Released before the assertion, so a failure reports instead of hanging.
+        drop(held);
+        assert_eq!(
+            export
+                .expect("the export waited for the store's connection")
+                .unwrap()
+                .through_sequence,
+            1
+        );
+    });
+}
+
+#[test]
 fn read_only_snapshot_rejects_unknown_schema() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("unknown.sqlite3");
@@ -474,6 +548,7 @@ fn completed_summary_reads_and_startup_do_not_page_through_chunk_bodies() {
     }
     connection.execute_batch("PRAGMA shrink_memory;").unwrap();
     let store = MutationStore {
+        path,
         connection: Mutex::new(connection),
     };
     let before = sqlite_cache_misses(&store.connection().unwrap());

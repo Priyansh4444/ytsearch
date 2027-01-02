@@ -3,7 +3,7 @@ use std::{
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -27,6 +27,12 @@ fn retaining_page_cache() -> bool {
     RETAIN_PAGE_CACHE.load(Ordering::Relaxed)
 }
 const SEQUENTIAL_RECLAIM_BYTES: u64 = 8 * 1024 * 1024;
+/// Disk traffic a mutation snapshot may cause each second, reads and writes
+/// together: half of what a shared-cpu-4x Machine gets from its volume (about
+/// 30 MiB/s, 2027-01-02). An unpaced copy used all of it, and searches that
+/// missed the page cache waited for seconds or failed. I/O priority does not
+/// help, because the limit is applied outside the Machine.
+const SNAPSHOT_BYTES_PER_SECOND: u64 = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const BACKGROUND_CPU_NICE: libc::c_int = 10;
 
@@ -190,12 +196,54 @@ impl Seek for ColdWriter {
     }
 }
 
+/// Holds background disk traffic to `SNAPSHOT_BYTES_PER_SECOND`.
+pub struct SnapshotPace {
+    due: Instant,
+}
+
+impl SnapshotPace {
+    pub(crate) fn start() -> Self {
+        Self {
+            due: Instant::now(),
+        }
+    }
+
+    /// Blocks until traffic of `bytes`, already done, fits the rate.
+    pub(crate) fn spend(&mut self, bytes: u64) {
+        std::thread::sleep(self.delay(bytes, Instant::now()));
+    }
+
+    /// Time spent waiting for anything else earns no credit: a stalled client
+    /// must not be followed by a burst.
+    fn delay(&mut self, bytes: u64, now: Instant) -> Duration {
+        let cost =
+            Duration::from_micros(bytes.saturating_mul(1_000_000) / SNAPSHOT_BYTES_PER_SECOND);
+        self.due = self.due.checked_add(cost).map_or(now, |due| due.max(now));
+        self.due.saturating_duration_since(now)
+    }
+}
+
+/// Writes back the first `length` bytes another handle wrote to `file` and
+/// drops them from the page cache, so a copy does not displace the serving
+/// index.
+pub fn settle_written(file: &File, length: u64) -> io::Result<()> {
+    file.sync_data()?;
+    advise_dont_need(file, 0, length);
+    Ok(())
+}
+
+/// Drops `from..to` of a file that was only read from the page cache.
+pub fn release_read(file: &File, from: u64, to: u64) {
+    advise_dont_need(file, from, to.saturating_sub(from));
+}
+
 /// Marks sequential source bytes cold as soon as the decoder has consumed
 /// them. This keeps the active mmap generation resident during publication.
 pub(crate) struct ColdReader {
     input: File,
     position: u64,
     advised_through: u64,
+    pace: Option<SnapshotPace>,
 }
 
 /// Lowers the current publication thread's Linux block-I/O priority and
@@ -247,7 +295,15 @@ impl ColdReader {
             input,
             position: 0,
             advised_through: 0,
+            pace: None,
         })
+    }
+
+    /// A reader for a snapshot, held to the snapshot's disk rate.
+    pub(crate) fn open_paced(path: &Path) -> io::Result<Self> {
+        let mut reader = Self::open(path)?;
+        reader.pace = Some(SnapshotPace::start());
+        Ok(reader)
     }
 
     fn reclaim_consumed(&mut self) {
@@ -264,8 +320,12 @@ impl ColdReader {
 impl Read for ColdReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.input.read(buffer)?;
+        let before = self.position;
         self.position = self.position.saturating_add(read as u64);
         self.reclaim_consumed();
+        if let Some(pace) = &mut self.pace {
+            pace.spend(self.position.saturating_sub(before));
+        }
         Ok(read)
     }
 }
@@ -400,6 +460,20 @@ mod tests {
         assert_eq!(output.high_watermark, 8);
         assert_eq!(output.advised_through, 8);
         assert_eq!(std::fs::read(path).unwrap(), b"aZcdefgh");
+    }
+
+    #[test]
+    fn snapshot_pace_holds_the_rate_and_saves_no_credit() {
+        let start = Instant::now();
+        let second = SNAPSHOT_BYTES_PER_SECOND;
+        let mut pace = SnapshotPace { due: start };
+        // A second's traffic done in 0.25 s waits for the other 0.75 s.
+        let now = start + Duration::from_millis(250);
+        assert_eq!(pace.delay(second, now), Duration::from_millis(750));
+        // After ten idle seconds only the next traffic counts.
+        let now = start + Duration::from_secs(11);
+        assert_eq!(pace.delay(second, now), Duration::ZERO);
+        assert_eq!(pace.delay(second, now), Duration::from_secs(1));
     }
 
     #[test]

@@ -13,7 +13,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, num::NonZeroU16, sync::Arc};
-use tokio_util::io::ReaderStream;
 use youtube_index_store::{
     BackendReadiness, ChannelDeletionScope, ChannelDocument, IndexOperation, IndexStoreError,
     RAW_PUBLICATION_API_VERSION, VideoIdPage, VideoReplacement,
@@ -210,10 +209,7 @@ async fn publication_snapshot(
 ) -> Result<Response, AdminError> {
     authorize(&state, &headers)?;
     let snapshot = state.remote_publication.open_snapshot(&job_id).await?;
-    let mut response = Response::new(Body::from_stream(ReaderStream::with_capacity(
-        snapshot.file,
-        256 * 1024,
-    )));
+    let mut response = Response::new(snapshot.body);
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/vnd.sqlite3"),

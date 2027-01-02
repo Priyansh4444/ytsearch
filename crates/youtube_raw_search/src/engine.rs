@@ -44,11 +44,6 @@ const POSTING_SHARDS: usize = 256;
 // and 3 MiB halved build writes with byte-identical output, and peak RSS rose
 // from 350 MB to 530 MB.
 const MAX_POSTING_SHARD_BYTES: u64 = 256 * 1024 * 1024;
-// Pair records have substantially more decoded map overhead than unigram
-// records, hence the smaller limit. A single pair can exceed it at corpus
-// scale; those leaves are coalesced and encoded through a constant-memory
-// stream.
-const MAX_BIGRAM_SHARD_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_BIGRAM_TERM_DOCUMENTS: u32 = 50_000;
 
 // Tests compare the position scan with the bigram phrase path. Production
@@ -238,6 +233,7 @@ mod conjunction;
 mod document_store;
 mod moments;
 mod pair_list;
+mod pairs;
 mod partition;
 mod plan_bounds;
 mod postings;

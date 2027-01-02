@@ -277,6 +277,45 @@ async fn corrupted_upload_is_removed_and_restart_preserves_n_plus_one() {
 }
 
 #[tokio::test]
+async fn restart_checks_a_snapshot_only_until_its_job_is_activated() {
+    let fixture = fixture();
+    replace(&fixture.store, "video-n", "snapshotonly", "operation-n");
+    let job = fixture.publication.prepare().await.unwrap();
+    let (generation, manifest) = detached_for_job(&fixture, &job);
+    let snapshot = fixture
+        .publication
+        .job_directory(&job.job_id)
+        .unwrap()
+        .join(SNAPSHOT_FILE);
+    let restart = || {
+        RemotePublication::new(
+            Arc::clone(&fixture.engine),
+            Arc::clone(&fixture.store),
+            Arc::clone(&fixture.publisher),
+        )
+    };
+    let intact = fs::read(&snapshot).unwrap();
+    let mut damaged = intact.clone();
+    *damaged.last_mut().unwrap() ^= 0xff;
+
+    fs::write(&snapshot, &damaged).unwrap();
+    assert!(matches!(restart(), Err(IndexStoreError::InvalidInput(_))));
+
+    fs::write(&snapshot, &intact).unwrap();
+    accept(&fixture.publication, &job, manifest).await;
+    for name in RAW_GENERATION_FILES {
+        upload(&fixture.publication, &job, &generation, name).await;
+    }
+    fixture.publication.activate(&job.job_id).await.unwrap();
+    fs::write(&snapshot, &damaged).unwrap();
+    let restarted = restart().expect("an activated job's snapshot is not read again");
+    assert_eq!(
+        restarted.status(&job.job_id).await.unwrap().status,
+        RemoteJobStatus::Activated
+    );
+}
+
+#[tokio::test]
 async fn restart_retires_a_schema_seven_v1_prepared_job_and_prepares_v2() {
     for legacy_format in ["raw-index-schema-7-v1", "raw-index-schema-8-v1"] {
         let fixture = fixture();

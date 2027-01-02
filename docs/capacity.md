@@ -12,7 +12,7 @@ numbers when you remeasure; projections assume linear growth from them.
 | Index size | schema 9, in production: 2.5 GB for 9.87M documents, 251 B per document. [Schema 10](index-format.md): 1.5 GB, 148 B per document, about 19 MB per creator. Schema 11: 1.4 GB, 143 B per document | copy of production's volume (2026-12-22; schema 11 2027-01-01) |
 | Reader | 4 shared vCPUs, 2 GiB since 2026-11-24 (4 GiB from 2026-11-17, 2.5 GiB before); about 1.3 GB of process memory including about 0.9 GB for the hybrid-search sidecar, index memory-mapped into the rest |  `fly.raw-search.toml`, [reader playbook](playbooks/reader-performance.md) |
 | Publication | rebuilds the whole generation: 71 minutes for 9.37M documents on the queue worker's 2 shared vCPUs (2026-10-07; 70–80 s on a dedicated builder in the schema-6 era) | queue worker logs |
-| Cold start | up to 193 s to checksum and open a generation (2 GB canary, 2026-08-31) | [release gate](operations/raw-publication-release.md) |
+| Cold start | about 100 s to checksum and open a schema-9 generation (production volume copy, 2027-01-02); up to 193 s on a 2 GB canary (2026-08-31) | [release gate](operations/raw-publication-release.md) |
 
 ## Search traffic: ample headroom, two ceilings
 
@@ -74,6 +74,7 @@ publication, which is the next limit. The figures below are for schema 9:
 | Volume: active, rollback and staging generations plus the WAL (the base index is in the image) | 6.1 GB of 20 GB | about 3x the corpus |
 | Cold start checksums every generation file before serving | up to 193 s of downtime per restart | already the longest outage a release causes |
 | Publication disk: the build needs `RAW_PUBLICATION_MIN_FREE_BYTES` (8 GB) free and peaks at about 3x its 2.0 GB output plus the 1.16 GB mutation snapshot, about 7 GB | queue worker: extended from 10 to 12 GB on 2026-10-17; portable transcripts and bounded ASR work use 2.44 GB, including 1.53 GB of resumable transcription data | the prior 10 GB volume had only 7.45 GB free and blocked all publication; retain the 8 GB guard and reserve cache space separately. The publication-only builder retains its empty 10 GB volume |
+| Mutation snapshot: each publication copies the reader's whole mutation store, hashes it and sends it to the builder | 1.9 GB; paced to 16 MiB/s of disk traffic, half of what the reader's volume allows, so it takes about 7.5 minutes. Unpaced it took 4, and searches waited for the disk: p95 3.1 s and some failures, against 0.1 s paced (copy of production, 2027-01-02) | grows with every indexed video; about 4 minutes more per GB. Sending only the mutations since the last snapshot would end the growth |
 | Activation | The publisher allows 120 s per activation. The reader reserves half for warm-up. | On 2026-12-20 three hourly attempts timed out 21–22 s after opening generation metadata under the former 20 s warm-up budget. A timeout keeps the previous generation active and blocks queue progress until publication succeeds. |
 
 The architectural fixes, in order of value:

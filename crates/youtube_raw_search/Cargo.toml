@@ -23,7 +23,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
 youtube_search_service = { path = "../youtube_search_service" }
 youtube_index_store = { path = "../youtube_index_store" }
 youtube_ingest = { path = "../youtube_ingest" }

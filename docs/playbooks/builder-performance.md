@@ -64,3 +64,8 @@ moments (320,000 lines, 336 MB JSONL):
   allocations to 30.06 million, and identical 54,153,784-byte indexes. A/A
   elapsed noise was 1.009. Head heaptrack peak heap was 51.39 MB against
   master's 52.05 MB.
+
+Measured 2027-01-02 on a Fly performance-8x machine with the production base corpus
+and mutation store (9.89M lines), two alternating runs each: decoding each
+posting shard once took the posting stage from 67 to 69 s down to 41 to 49 s, and the
+whole build from 303 to 308 s down to 257 to 290 s. All 15 files were the same.

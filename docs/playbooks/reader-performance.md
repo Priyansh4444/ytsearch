@@ -105,6 +105,20 @@ Measured 2027-01-01 on a Fly performance-4x machine, moving loops to Blood 0.0.3
   reader, two walks in three end within three postings. Calling it after four
   postings cost 2% more CPU, and after sixteen it was level, so it was dropped.
 
+Measured 2027-01-02 on a Fly performance-8x machine, building a generation from the
+base corpus and the production mutation store (9.89M lines), three runs each:
+
+- Writing the pair indexes in `blood/pairs` took 16 to 18 s instead of 71 to 74 s,
+  and the whole build about 259 s instead of 306 s (two pairs of runs in a fair
+  order). Every file was byte for byte the same. The build writes 7.8 GB instead
+  of 11.4 GB. Peak memory did not change; another stage sets it.
+- Most of it should be the algorithm, which was not timed in Rust: a pair is a
+  12-byte record of numbers, not two strings, and records are sorted in batches
+  instead of collected in hash maps of split shards.
+- A profile of 330 searches had no loop left that takes a batch. The largest
+  share, 15%, is `TextAlternativeCursor::advance_to`, which moves a few postings
+  at a time.
+
 Measured 2026-12-22 while designing [schema 10](../index-format.md), on the full
 index:
 

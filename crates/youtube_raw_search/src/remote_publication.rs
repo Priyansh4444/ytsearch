@@ -1,6 +1,6 @@
 use crate::{
     GenerationCompatibility, MutationStore, Publisher, ReloadableEngine,
-    cache_io::{BackgroundIoGuard, run_background_work},
+    cache_io::{BackgroundIoGuard, ColdReader, run_background_work},
 };
 use axum::body::Body;
 use http_body_util::BodyExt;
@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
+use tokio_util::io::{ReaderStream, SyncIoBridge};
 use youtube_index_store::{
     IndexStoreError, RawGenerationFile, RawGenerationManifest, RawGenerationUpload,
     RawPublicationJob, RawPublicationStatus as RemoteJobStatus,
@@ -38,6 +39,7 @@ const MAX_GENERATION_FILE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const MAX_GENERATION_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MIN_FREE_AFTER_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const UPLOAD_BUFFER_BYTES: usize = 256 * 1024;
+const DOWNLOAD_BUFFER_BYTES: usize = 256 * 1024;
 /// A worker that stops in the middle of an upload may never close its
 /// connection, and the upload holds the lock every other publication step
 /// needs. From 2026-12-24 that blocked every publication for eight days.
@@ -91,7 +93,7 @@ struct PersistedJob {
 }
 
 pub(crate) struct SnapshotDownload {
-    pub file: tokio::fs::File,
+    pub body: Body,
     pub bytes: u64,
     pub blake3: String,
 }
@@ -118,10 +120,14 @@ impl RemotePublication {
         };
         if publication.state_path().exists() {
             let job = publication.load_job()?;
-            verify_snapshot(
-                &publication.job_directory(&job.job_id)?.join(SNAPSHOT_FILE),
-                &job,
-            )?;
+            // Nothing reads an activated job's snapshot again, and hashing 1.9 GB
+            // kept search down for 55 s longer at every start (2027-01-02).
+            if job.status != RemoteJobStatus::Activated {
+                verify_snapshot(
+                    &publication.job_directory(&job.job_id)?.join(SNAPSHOT_FILE),
+                    &job,
+                )?;
+            }
             if job.compatibility != publication.compatibility {
                 // A prepared generation is derived state: the mutation WAL is
                 // still authoritative. Retire jobs from an older index format
@@ -220,11 +226,24 @@ impl RemotePublication {
     ) -> Result<SnapshotDownload, IndexStoreError> {
         let _operation = self.operation.lock().await;
         let job = self.load_matching_job(job_id)?;
-        let file = tokio::fs::File::open(self.job_directory(job_id)?.join(SNAPSHOT_FILE))
-            .await
+        let mut file = ColdReader::open_paced(&self.job_directory(job_id)?.join(SNAPSHOT_FILE))
+            .map_err(map_io)?;
+        let (reader, writer) = tokio::io::duplex(DOWNLOAD_BUFFER_BYTES);
+        let mut writer = SyncIoBridge::new(writer);
+        // The thread ends with the response: when the client goes away the
+        // next write fails. A failed read ends the body early, which the
+        // client refuses because it knows the length and the digest.
+        std::thread::Builder::new()
+            .name("raw-publication-download".to_string())
+            .spawn(move || {
+                let _background_io = BackgroundIoGuard::enter();
+                if let Err(error) = std::io::copy(&mut file, &mut writer) {
+                    tracing::warn!(%error, "publication snapshot download stopped");
+                }
+            })
             .map_err(map_io)?;
         Ok(SnapshotDownload {
-            file,
+            body: Body::from_stream(ReaderStream::with_capacity(reader, DOWNLOAD_BUFFER_BYTES)),
             bytes: job.snapshot_bytes,
             blake3: job.snapshot_blake3,
         })
